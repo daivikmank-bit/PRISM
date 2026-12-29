@@ -11,6 +11,7 @@ Labels used below:
 - **[Tested]**: run on llama.cpp commit `4ce0974` (28 Dec 2026) with a tiny random-weight Qwen2 model on one machine. This proves the mechanism, not performance on real hardware.
 - **[Source]**: read directly in that commit's code.
 - **[Estimate]**: arithmetic from model dimensions. Replace it with a measurement as soon as you have one.
+- **[Repo]**: covered by an automated test in this repository (tiny random-weight model, one machine).
 
 ---
 
@@ -27,6 +28,7 @@ Agree on these with your team and guide first. The first three affect whether th
 | 5 | 14B at Q4_K_M is 7.8–8 GB | The published Qwen2.5-14B-Instruct file is 8.99 GB | Size for 9 GB. This strengthens the "does not fit one laptop" argument |
 | 6 | In-flight activation is "a few KB" | Hidden size 5120 × 4 bytes = 20 KB per token | Still small. Used in the sizing below |
 | 7 | Token-for-token parity on any laptops | AVX2 and AVX-512 builds gave different logits (max difference 0.023) on the same input **[Tested]** | Build every node with identical CPU flags (section 7) |
+| 8 | Quantized parity is automatic | llama.cpp repacks quantized weights by default. Results then depend on how many rows share a batch: the same prompt gave logits up to 0.2 apart alone and batched, and a split Q4_K_M model did not match the full one. With repacking off, all of them are bit-identical **[Repo]** (ARM; CI repeats it on x86) | Load with `use_extra_bufts = false`. Measure the speed cost in week 5 |
 
 ### How PRISM differs from existing work
 
@@ -49,7 +51,7 @@ Expect this question from any reviewer or interviewer.
  Client (OpenAI-style HTTP, streaming)
     |
  COORDINATOR: tokenizer, request queue, token log, plan + epoch, heartbeats, sampling
-    | tokens                                                          ^ logits
+    | tokens                                                          ^ top-k logits
     v                                                                 |
  Node A [chunk 0][chunk 1] -> Node B [2][3] -> Node C [4][5] -> Node D [6][7]
          each hop carries activations; the SENDER keeps a log of what it sent
@@ -62,6 +64,8 @@ Expect this question from any reviewer or interviewer.
 | **Plan** | Which node runs which chunk |
 | **Epoch** | A number that increases with every new plan. Messages from an older epoch are rejected |
 
+**Where the coordinator runs:** on a fifth machine, which can be weak because it holds no layers. If you only have four, run it on one of them and leave that laptop out of every kill test: losing it is a coordinator failure, which is not covered.
+
 **Why chunks:** a node normally hosts two. When it dies, its two chunks go to two different survivors. Recovery never merges models; it just starts another stage instance. This is the exact operation tested in section 5.
 
 ### Failure assumptions
@@ -69,8 +73,8 @@ Expect this question from any reviewer or interviewer.
 | Covered | Not covered |
 |---|---|
 | One worker node lost at a time (crash, power-off, cable pulled) | Coordinator failure (single point of failure, stated openly) |
-| A frozen node that wakes up later (rejected by epoch) | Two simultaneous failures: affected requests restart from the token log |
-| | Malicious nodes, encryption, authentication. Use a private LAN only |
+| A frozen node that wakes up later (rejected by epoch) | A second loss before the first node is replaced. Two 8 GB survivors would need 4 chunks each (5.6–6.7 GB), so the 14B model no longer fits. The coordinator stops serving, keeps the token logs, and replays them once a node rejoins |
+| A dead node coming back: it sends `HELLO` and joins empty | Malicious nodes, encryption, authentication. Use a private LAN only |
 
 ---
 
@@ -90,9 +94,13 @@ Qwen2.5-14B: 48 layers, hidden size 5120, 8 KV heads of 128 dimensions. KV cache
 |---|---|---|
 | Normal, 4 nodes | 2.8–3.4 GB | Yes |
 | One node dead, one survivor takes everything | ~5.6–6.7 GB | **No** |
-| One node dead, chunks spread over two survivors | up to ~4.8 GB | Yes, but tight |
+| One node dead, chunks spread over two survivors | up to ~4.8 GB, or ~5.3 GB with activation logs | Barely. Compute buffers may not fit |
 
-Activation logs and compute buffers are extra: 8 users at full context add about 320 MB per hop. Start with **8 users × 2,048 tokens** as the hard cap and enforce it at admission. Measure actual memory in week 5, with weight repacking (`GGML_CPU_REPACK`) both on and off, because repacked weights may no longer be shared with the memory-mapped file.
+Activation logs and compute buffers are extra: 8 users at full context add about 335 MB per hop **to another node**. A node can have two such hops after a recovery, for example when it holds chunks 0, 4 and 5.
+
+Start with **8 users × 2,048 tokens** as the hard cap and enforce it at admission. The cap must fit the *one node dead* row, not the normal row. If week 5 shows that it does not, drop to 4 users, which brings the worst case to about 4.4 GB plus buffers. Measure again in week 8, when the activation log exists.
+
+Every chunk file also carries a copy of `token_embd` (section 4). That is about 3 GB of extra disk across all 8 chunks. In memory it is file-backed and unused outside the first chunk, so the system can evict it; confirm this in week 5.
 
 ---
 
@@ -100,7 +108,7 @@ Activation logs and compute buffers are extra: 8 users at full context add about
 
 libllama has no public "run layers 6 to 11" call, but the pieces exist: a batch accepts embeddings instead of tokens, and a context can return embeddings instead of logits. Only the end of the graph needs changing.
 
-**Patch to `src/models/qwen2.cpp` [Tested]:**
+**Patch to `src/models/qwen2.cpp` [Repo]**, kept in `third_party/patches/`:
 
 ```diff
 -    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
@@ -125,7 +133,7 @@ libllama has no public "run layers 6 to 11" call, but the pieces exist: a batch 
 
 1. Copy all metadata, and set `block_count = b - a`.
 2. Keep `blk.a` to `blk.(b-1)`, renumbered from 0. Copy the quantized bytes unchanged.
-3. Keep `token_embd` in every chunk for now, because the graph builder needs it to exist. Removing it from later chunks is a week 11 optimisation.
+3. Keep `token_embd` in every chunk for now, because the graph builder needs it to exist. Removing it from later chunks is a week 11 optimisation. The last chunk of a *tied* model (the 1.5B one has no `output.weight`) must always keep it, because it doubles as the output head.
 4. Keep `output_norm` and `output` only in the last chunk.
 5. Write a manifest with the layer range and SHA-256 of each file.
 
@@ -137,7 +145,7 @@ libllama has no public "run layers 6 to 11" call, but the pieces exist: a batch 
 | Middle | embeddings | true | NONE | all |
 | Last | embeddings | false | NONE | last token of each sequence |
 
-**Pin the commit.** `llama_batch_init` and `llama_decode` are already deprecated in favour of `llama_batch_ext` and `llama_process`. Do not upgrade llama.cpp mid-project.
+**Pin the commit.** `llama_batch_init` and `llama_decode` are already deprecated in favour of `llama_batch_ext` and `llama_process`. PRISM uses the new calls. Do not upgrade llama.cpp mid-project.
 
 ---
 
@@ -161,25 +169,35 @@ So start with fp32. Halving the traffic with fp16 is a later option that gives u
 
 | Data | Stored by | If the holder dies |
 |---|---|---|
-| Token IDs per request | Coordinator | Out of scope |
+| Token IDs per request. This is also the replay log for chunk 0 | Coordinator | Out of scope |
 | Activations sent over hop *i* | The sending stage | Rebuilt automatically when that stage replays its own input. Logs are needed only for hops between nodes |
 | KV cache | The stage itself, never copied | Rebuilt by replay |
-| All chunk files | Every node's local disk (~9 GB) | Already present on survivors |
+| All chunk files | Every node's local disk (~12 GB, or ~9 GB once later chunks drop `token_embd`) | Already present on survivors |
 
 ### Recovery sequence
 
 ```
 1. DETECT    coordinator misses N heartbeats, or the socket drops
-2. FENCE     epoch += 1; survivors drop any message from an older epoch
-3. PAUSE     stop admitting requests; survivors finish or abandon their current batch
-4. ROLL BACK every survivor trims each sequence to the last token the coordinator committed
-5. REPLACE   give each dead chunk to the survivor with the most free memory; load it from disk
-6. REPLAY    for each active request, the previous stage sends its log; the new stage rebuilds its KV
-7. VERIFY    all stages report the same last position for each sequence
-8. RESUME    publish the new plan; continue from the next token
+2. PAUSE     stop admitting requests and starting steps
+3. FENCE     epoch += 1; choose new owners; send PLAN to survivors, which drop any
+             older message, abandon their current batch, and load their new chunks
+4. ROLL BACK every survivor trims each sequence, in its KV cache AND its activation
+             logs, to the last committed position
+5. REPLAY    for each active request, the previous stage sends its log (for chunk 0,
+             the coordinator sends the tokens); the new stage rebuilds its KV
+6. VERIFY    every stage reports the same last position for each sequence
+7. RESUME    coordinator sends RESUME; continue from the next token
 ```
 
-Step 4 is easy to forget. At the moment of failure, earlier stages may already have processed a token that later stages never saw. Use `llama_memory_seq_rm` to trim them back. If the dead node held two consecutive chunks, replay the first one fully before the second, since the first regenerates the second's input.
+PLAN goes out in step 3, not at the end: nodes must know the new epoch to reject old messages, and the new owners to replay to them. Each step waits for an `ACK` from every survivor. If another node dies meanwhile, start again from step 1 with a new epoch. If the remaining nodes cannot hold the model, stop and wait for a node to rejoin (section 2).
+
+**Committed position:** the highest position whose `LOGITS` the coordinator has received. The newest sampled token sits one position later and has not been through the model yet, so it is fed again on resume. A prompt piece commits the same way, which covers a crash in the middle of a prompt.
+
+**Step 3, who gets a chunk:** first the survivor that already runs a neighbouring chunk, which avoids an extra network hop and log; otherwise the one with the most free memory. Only choose nodes where the chunk, its KV cache and its logs fit, and recount after each placement.
+
+**Step 4 is easy to forget.** At the moment of failure, earlier stages may already have processed a token that later stages never saw. Use `llama_memory_seq_rm` to trim them back. A log that is not trimmed would replay that token twice.
+
+**Step 5, two chunks in a row:** replay the first one fully before the second, since the first regenerates the second's input **[Repo]**. A rebuilt stage refills its own outgoing log, but does not send replay output to a surviving stage, which already has it.
 
 **Rule: commit after sampling.** A token counts as generated only when the coordinator has sampled and logged it. Everything after the last committed token is thrown away. The user sees a pause, never a repeated or changed token.
 
@@ -211,6 +229,10 @@ Node D                   G1   G2
 
 **Network cost [Estimate]:** on gigabit Ethernet, one token takes about 0.16 ms per hop and a 512-token prompt about 84 ms per hop. Wi-Fi is much less predictable, so use cables for every benchmark.
 
+**Logits are the bigger cost.** One full row for Qwen2.5-14B is 152,064 × 4 bytes = 608 KB, or about 5 ms per user per token: 30 times one activation hop. So the last stage sends only the **top 64** (token ID, logit) pairs, about 0.5 KB. That is exact for greedy and for top-k up to 64, so cap top-k there. Send full rows only in parity tests.
+
+**Reusing a sequence ID:** `SEQ_END` and `TRIM` travel straight to each node, while activations pass through the pipeline, so they can overtake each other. Send them only when that request's group has no batch in flight, and wait for every `ACK` before giving the ID to a new request.
+
 ---
 
 ## 7. Wire protocol
@@ -220,48 +242,57 @@ TCP with `TCP_NODELAY`, little-endian, fixed 48-byte header, then the payload.
 ```c
 struct prism_hdr {        // 48 bytes
     uint32_t magic;       // 'PRSM'
-    uint16_t version;
-    uint16_t type;        // see the table below
-    uint64_t epoch;       // plan number; reject if older than current
+    uint8_t  version;
+    uint8_t  type;        // see the table below
+    uint16_t dst_chunk;   // which chunk this is for; 0xFFFF if none
+    uint64_t epoch;       // plan number; must equal the current one
     uint64_t batch_id;    // increases per step; makes duplicates detectable
     uint32_t n_tokens;
-    uint32_t n_embd;
-    uint32_t dtype;       // 0 = f32, 1 = f16
+    uint32_t n_embd;      // values per row
+    uint16_t dtype;       // 0 = f32, 1 = f16
+    uint16_t flags;       // 1 = replay, 2 = last piece of a replay
     uint32_t meta_len;    // bytes of per-token {seq_id, pos} entries
-    uint32_t data_len;    // bytes of tensor data
-    uint32_t crc32;       // over meta + data
+    uint32_t data_len;    // bytes of tensor data, or JSON for control messages
+    uint32_t crc32;       // over header (this field zero) + meta + data
 };
 ```
 
+A node runs several chunks, not always neighbouring ones after a recovery, so each message names its chunk. The checksum includes the header because a corrupted epoch or chunk number is as harmful as corrupted data. After any malformed message, close the connection: the stream cannot be resynchronised.
+
 | Type | Direction | Purpose |
 |---|---|---|
-| `HELLO` | node → coordinator | Node ID, RAM, CPU flags, commit, chunk hashes. **Refuse mismatched builds** |
+| `HELLO` | node → coordinator | Node ID, RAM, CPU flags, commit, chunk hashes. **Refuse mismatched builds.** The only type exempt from the epoch check |
 | `HEARTBEAT` | node → coordinator | Liveness, free memory, queue depth |
 | `PLAN` | coordinator → node | New epoch and chunk assignment |
+| `TOKENS` | coordinator → first stage | Token IDs for one batch |
 | `ACT` | stage → stage | Activations for one batch |
-| `LOGITS` | last stage → coordinator | Logits for sampling |
+| `LOGITS` | last stage → coordinator | Top-k logits for sampling; also commits the position |
 | `TRIM` | coordinator → node | Cut a sequence back to a position |
 | `REPLAY` | coordinator → node | Send the log for a sequence to a new stage |
 | `SEQ_END` | coordinator → node | Free the KV cache and logs |
+| `ACK` | node → coordinator | Step done, with the last position of each sequence in each chunk |
+| `RESUME` | coordinator → node | Recovery verified; continue |
+| `ERROR` | node → coordinator | Something failed, with the reason |
 
-**Build every node the same way,** for example `-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON`. With `GGML_NATIVE=ON`, mixed laptops produce slightly different numbers and you will chase bugs that are not there. All nodes should run Linux; test WSL2 networking early if anyone must stay on Windows.
+**Build every node the same way,** for example `-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON`. The repository's `CMakeLists.txt` already sets these. With `GGML_NATIVE=ON`, mixed laptops produce slightly different numbers and you will chase bugs that are not there. A Mac with Apple silicon is fine for development, but cannot join an x86 cluster. All nodes should run Linux; test WSL2 networking early if anyone must stay on Windows.
 
 ---
 
 ## 8. Repository layout
 
 ```
-prism/
-  third_party/llama.cpp        # pinned submodule + patches/0001-stage-shard.patch
+PRISM/                         # * = not written yet
+  third_party/llama.cpp        # pinned submodule
+  third_party/patches/         # 0001-stage-shard.patch, applied by CMake
   tools/split_gguf.py          # shard splitter
   src/
-    common/   protocol.{h,cpp}  socket.{h,cpp}  log.{h,cpp}
-    worker/   stage.{h,cpp}     activation_log.{h,cpp}  worker_main.cpp
-    coord/    planner.{h,cpp}   scheduler.{h,cpp}  membership.{h,cpp}
-              recovery.{h,cpp}  http_api.{h,cpp}   coord_main.cpp
-  dashboard/                   # plain HTML/JS polling /metrics
-  tests/      parity/  protocol/  fault/
-  bench/      run.py  prompts.jsonl  results/
+    common/   protocol.{h,cpp}  socket.{h,cpp}  log.{h,cpp}*
+    worker/   stage.{h,cpp}     activation_log.{h,cpp}  worker_main.cpp*
+    coord/    membership.{h,cpp}  planner.{h,cpp}*  scheduler.{h,cpp}*
+              recovery.{h,cpp}*   http_api.{h,cpp}*  coord_main.cpp*
+  dashboard/*                  # plain HTML/JS polling /metrics
+  tests/      test_protocol  test_network  test_parity
+  bench/*     run.py  prompts.jsonl  results/
 ```
 
 Core interface:
@@ -273,7 +304,7 @@ public:
     Output decode(const Batch & in);              // tokens or activations in
     void   trim(int seq, int last_pos);           // drop everything after last_pos
     void   clear(int seq);
-    int    last_pos(int seq) const;
+    int    last_pos(int seq) const;               // -1 if empty
 };
 ```
 
@@ -283,19 +314,21 @@ public:
 
 Each week ends with a gate. If a gate fails, fix it before moving on.
 
+**Progress, 29 Dec 2026:** code for the week 1 and 2 gates is written and passing on one machine, and so is the week 3 gate, on a tiny model rather than the 1.5B one. The week 8 rebuild gate also passes in one process. Still open: the 1.5B model, real laptops, and everything over the network. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
+
 | Week | Build | Gate |
 |---|---|---|
-| **1** | C++ basics; client/server socket exercise that sends an array and returns it transformed | Survives 10,000 messages, including partial reads |
-| **2** | Git and CI; add heartbeats and "dead after N missed" to the exercise | Kill and freeze (`SIGSTOP`) are both detected |
-| **3** | LLM basics; build the pinned llama.cpp; run a 1.5B Qwen2.5 model; apply the patch; write the splitter | **3 chunks in one process give bit-identical logits to the full model** |
+| **1** | Repo and basic CI; build the pinned llama.cpp; C++ basics; client/server socket exercise that sends an array and returns it transformed | Survives 10,000 messages, including partial reads |
+| **2** | Extend CI with AddressSanitizer; add heartbeats and "dead after N missed" to the exercise | Kill and freeze (`SIGSTOP`) are both detected |
+| **3** | LLM basics; run a 1.5B Qwen2.5 model; apply the patch; write the splitter | **3 chunks in one process give bit-identical logits to the full model** |
 | **4** | Protocol, worker and coordinator; static 2-node split with a small model | Same tokens as one machine on 20 prompts, over the network |
 | **5** | 4 nodes, 8 chunks, 14B model; memory and speed baselines | 14B answers correctly; memory table filled with real numbers |
 | **6** | Several sequences per batch; admission cap; streaming HTTP API | 4 users at once, no output mixed between users |
 | **7** | Overlapping groups; prompt chunking | Total tokens/s with 4 groups clearly beats 1 group |
-| **8** | Activation log, epochs, trim; recovery with a manual trigger | Rebuilt stage gives the same tokens as an uninterrupted run |
-| **9** | Automatic detection, chunk reassignment, full recovery | Power off any worker mid-answer, and all active answers complete |
-| **10** | Integration; dashboard; scripted fault runs | 50 random kills, zero wrong or stuck requests |
-| **11** | Benchmarks and hardening. Rebalancing only if everything above is done | All tables in section 11 filled |
+| **8** | Activation log, epochs, trim; recovery with a manual trigger | Rebuilt stage gives the same tokens as an uninterrupted run; memory table re-measured with logs |
+| **9** | Automatic detection, chunk reassignment, full recovery | Power off any one worker mid-answer (not the coordinator's machine), and all active answers complete |
+| **10** | Integration; dashboard; scripted fault runs | 50 random kills, restoring the node after each, with zero wrong or stuck requests |
+| **11** | Benchmarks and hardening. Rebalancing only if everything above is done | Every question in section 11 answered with a measurement |
 | **12** | Buffer; demo rehearsal; report | Full demo succeeds 5 times in a row |
 
 **If you fall behind,** cut in this order: rebalancing, dashboard polish, prompt chunking, then drop from 14B to 7B. Never cut recovery or the parity tests; they are the project.
@@ -328,7 +361,7 @@ Everyone does weeks 1–3 together. For your resume, aim for **Engine** or **Sch
 Two warnings:
 
 - **Include a negative control.** Run recovery with replay disabled and confirm the parity test *fails*. Otherwise you do not know that the test can detect a bug.
-- **Batch shape may change low-order bits.** If a batched run differs slightly from a single run, compare logits with a tolerance before assuming a bug, and compare recovered runs only with uninterrupted runs that used the same batching.
+- **Batch shape must not change any bits.** It does when weight repacking is on (section 1, row 8), so keep it off. The parity test compares each request alone with the same request in a shared batch. If that fails on a new CPU or build, fix it before trusting any recovery result.
 
 ---
 
@@ -357,6 +390,7 @@ Report the median and p95 of at least 10 runs. Record laptop models, RAM, build 
 |---|---|---|
 | C++ learning curve eats the schedule | High | Shared weeks 1–3; small interfaces; run AddressSanitizer in CI from week 2 |
 | Memory too tight on 8 GB laptops | High | Measure in week 5; lower the user cap; get at least two 16 GB laptops |
+| Repacking off makes generation too slow | Medium | Measure in week 5. If it is, give up bit-exactness openly, and compare tokens instead |
 | Mixed CPUs break parity | Medium | Identical flags; `HELLO` refuses mismatches |
 | Race conditions during recovery | High | One coordinator thread owns all plan changes; epochs on every message |
 | Slow generation in the demo | Medium | Show total throughput and recovery, not single-user speed |
@@ -392,7 +426,7 @@ Fill in only with measured numbers:
 | Day | Do this |
 |---|---|
 | 1 | Agree on the section 1 changes. List every laptop's RAM, CPU and OS |
-| 2 | Clone and pin llama.cpp; build it on every laptop with the same flags |
+| 2 | Clone and pin llama.cpp; build it on every laptop with the same flags, plus `-DGGML_RPC=ON` for the day 3 baseline only |
 | 3 | Run stock `--rpc` across two laptops, then kill one and save the output |
 | 4 | Read `src/models/qwen2.cpp` and trace one layer from start to finish |
-| 5 | Set up the repo, CI and the week 1 socket exercise |
+| 5 | Build this repo on every laptop, run its tests, and start the week 1 socket exercise |

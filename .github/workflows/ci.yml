@@ -1,0 +1,30 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: engine
+            flags: -DPRISM_ENGINE=ON
+          - name: sanitizers   # network code only, so no llama.cpp build
+            flags: -DPRISM_ENGINE=OFF -DPRISM_SANITIZE=ON
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt && echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - run: cmake -G Ninja -B build ${{ matrix.flags }}
+      - run: ninja -C build
+      - run: ctest --test-dir build --output-on-failure -j2
