@@ -28,7 +28,7 @@ Agree on these with your team and guide first. The first three affect whether th
 | 5 | 14B at Q4_K_M is 7.8–8 GB | The published Qwen2.5-14B-Instruct file is 8.99 GB | Size for 9 GB. This strengthens the "does not fit one laptop" argument |
 | 6 | In-flight activation is "a few KB" | Hidden size 5120 × 4 bytes = 20 KB per token | Still small. Used in the sizing below |
 | 7 | Token-for-token parity on any laptops | AVX2 and AVX-512 builds gave different logits (max difference 0.023) on the same input **[Tested]** | Build every node with identical CPU flags (section 7) |
-| 8 | Quantized parity is automatic | llama.cpp repacks quantized weights by default. Results then depend on how many rows share a batch: the same prompt gave logits up to 0.2 apart alone and batched, and a split Q4_K_M model did not match the full one. With repacking off, all of them are bit-identical **[Repo]** (ARM; CI repeats it on x86) | Load with `use_extra_bufts = false`. Measure the speed cost in week 5 |
+| 8 | Parity is automatic once builds match | llama.cpp picks faster kernels by the number of rows in a batch, and they round differently: weight repacking, tiled K-quant kernels (x86, 8+ rows) and tiled flash attention (64+ rows). The same prompt then gives different logits alone and batched. With all three off, results are bit-identical **[Repo]** on ARM and x86 | `StageConfig::exact`, on by default, turns all three off. Measure the speed cost in week 5 |
 
 ### How PRISM differs from existing work
 
@@ -361,7 +361,7 @@ Everyone does weeks 1–3 together. For your resume, aim for **Engine** or **Sch
 Two warnings:
 
 - **Include a negative control.** Run recovery with replay disabled and confirm the parity test *fails*. Otherwise you do not know that the test can detect a bug.
-- **Batch shape must not change any bits.** It does when weight repacking is on (section 1, row 8), so keep it off. The parity test compares each request alone with the same request in a shared batch. If that fails on a new CPU or build, fix it before trusting any recovery result.
+- **Batch shape must not change any bits.** It does when llama.cpp may choose its faster kernels (section 1, row 8), so keep `exact` on. Test prompts must include some longer than 64 tokens, or the attention kernel is never exercised. The parity test compares each request alone with the same request in a shared batch. If that fails on a new CPU or build, fix it before trusting any recovery result.
 
 ---
 
@@ -390,7 +390,7 @@ Report the median and p95 of at least 10 runs. Record laptop models, RAM, build 
 |---|---|---|
 | C++ learning curve eats the schedule | High | Shared weeks 1–3; small interfaces; run AddressSanitizer in CI from week 2 |
 | Memory too tight on 8 GB laptops | High | Measure in week 5; lower the user cap; get at least two 16 GB laptops |
-| Repacking off makes generation too slow | Medium | Measure in week 5. If it is, give up bit-exactness openly, and compare tokens instead |
+| `exact` mode makes prompts or generation too slow | Medium | Measure in week 5. If it is, give up bit-exactness openly, and compare tokens instead |
 | Mixed CPUs break parity | Medium | Identical flags; `HELLO` refuses mismatches |
 | Race conditions during recovery | High | One coordinator thread owns all plan changes; epochs on every message |
 | Slow generation in the demo | Medium | Show total throughput and recovery, not single-user speed |

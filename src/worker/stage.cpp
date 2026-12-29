@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -18,12 +19,16 @@ void Stage::Deleter::operator()(llama_context * p) const { llama_free(p); }
 void Stage::Deleter::operator()(llama_batch_ext * p) const { llama_batch_ext_free(p); }
 
 Stage::Stage(const std::string & shard, StageRole role, const StageConfig & cfg) : role_(role), cfg_(cfg) {
+    // Tiled K-quant kernels (x86, 8 rows or more). The environment is the only
+    // switch, and llama.cpp reads it once, at the first matrix multiplication.
+    if (cfg.exact) setenv("GGML_CPU_TILED_MM", "0", 1);
+
     static std::once_flag once;
     std::call_once(once, llama_backend_init);
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers    = 0;
-    mp.use_extra_bufts = cfg.repack;
+    mp.use_extra_bufts = !cfg.exact;  // weight repacking
     model_.reset(llama_model_load_from_file(shard.c_str(), mp));
     if (!model_) throw std::runtime_error("cannot load shard " + shard);
     n_embd_  = static_cast<uint32_t>(llama_model_n_embd(model_.get()));
@@ -39,6 +44,8 @@ Stage::Stage(const std::string & shard, StageRole role, const StageConfig & cfg)
     cp.n_threads_batch = cfg.n_threads;
     cp.embeddings      = !gives_logits(role);
     cp.pooling_type    = LLAMA_POOLING_TYPE_NONE;
+    // Flash attention switches to a tiled version at 64 rows.
+    if (cfg.exact) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     ctx_.reset(llama_init_from_model(model_.get(), cp));
     if (!ctx_) throw std::runtime_error("cannot create a context for " + shard);
     batch_.reset(llama_batch_ext_init(ctx_.get()));

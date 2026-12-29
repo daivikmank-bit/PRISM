@@ -21,7 +21,7 @@ static StageConfig config() {
     StageConfig c;
     c.n_seq = kSeqs;
     c.n_ctx_per_seq = 256;
-    c.n_batch = 128;
+    c.n_batch = 256;
     c.n_threads = 2;
     return c;
 }
@@ -101,10 +101,11 @@ static void compare(const Output & a, const Output & b, Score & s) {
     }
 }
 
+// 7, 52 and 97 tokens: llama.cpp changes algorithm at 8 and at 64 rows.
 static Batch prompts() {
     Batch b;
     for (int seq = 0; seq < kSeqs; ++seq) {
-        for (int pos = 0; pos < 7 + 5 * seq; ++pos) {
+        for (int pos = 0; pos < 7 + 45 * seq; ++pos) {
             b.refs.push_back({seq, pos});
             b.tokens.push_back((seq * 97 + pos * 31 + 5) % 512);
         }

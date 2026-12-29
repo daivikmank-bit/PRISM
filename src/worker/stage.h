@@ -22,10 +22,11 @@ struct StageConfig {
     uint32_t n_ctx_per_seq = 2048;
     uint32_t n_batch       = 512;   // most rows in one decode() call
     int      n_threads     = 4;
-    // Repacked quantized weights are faster, but results then depend on how many
-    // rows share a batch. Recovery changes batch shapes, so it would no longer
-    // be exact. Keep this off unless you give up token-exact recovery.
-    bool     repack        = false;
+    // llama.cpp has faster kernels that it picks by the number of rows in a
+    // batch, and they round differently. Recovery changes batch shapes, so it is
+    // only token-exact without them. Part of this is process-wide: use the same
+    // value for every Stage in a process.
+    bool     exact         = true;
 };
 
 struct Batch {
