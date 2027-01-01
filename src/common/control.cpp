@@ -45,10 +45,13 @@ Manifest load_manifest(const std::string & shard_dir) {
     return parse("manifest", text, [&](const json & j) {
         Manifest m;
         j.at("source").get_to(m.source);
+        if (!j.contains("n_embd")) throw std::runtime_error("the manifest is from an older version: run tools/split_gguf.py again");
+        j.at("n_embd").get_to(m.n_embd);
         for (const auto & c : j.at("chunks")) {
             if (c.at("index").get<size_t>() != m.chunks.size()) throw std::runtime_error("bad manifest: chunks are out of order");
             m.chunks.push_back({shard_dir + "/" + c.at("file").get<std::string>(), c.at("bytes").get<uint64_t>(),
-                                c.at("sha256").get<std::string>()});
+                                c.at("sha256").get<std::string>(), c.at("memory_bytes").get<uint64_t>(),
+                                c.at("kv_bytes_per_token").get<uint64_t>()});
         }
         if (m.chunks.empty()) throw std::runtime_error("bad manifest: no chunks");
         return m;
@@ -56,7 +59,7 @@ Manifest load_manifest(const std::string & shard_dir) {
 }
 
 std::string to_json(const Hello & v) {
-    return json{{"node", v.node}, {"address", v.address}, {"build", v.build}, {"ram_bytes", v.ram_bytes},
+    return json{{"node", v.node}, {"address", v.address}, {"build", v.build}, {"ram_bytes", v.ram_bytes}, {"memory_bytes", v.memory_bytes},
                 {"epoch", v.epoch}, {"chunks", v.chunks}}.dump();
 }
 
@@ -67,6 +70,7 @@ Hello parse_hello(const std::string & text) {
         j.at("address").get_to(v.address);
         j.at("build").get_to(v.build);
         j.at("ram_bytes").get_to(v.ram_bytes);
+        j.at("memory_bytes").get_to(v.memory_bytes);
         j.at("epoch").get_to(v.epoch);
         j.at("chunks").get_to(v.chunks);
         if (v.node.empty()) throw std::runtime_error("bad HELLO: empty node id");

@@ -4,8 +4,8 @@
 // can be rolled back and the same batch run again. The scheduler sees nothing
 // but a slow step.
 //
-// Plan week 8: moves are requested by hand. A lost node is still fatal; choosing
-// new owners by itself is week 9.
+// When a node is lost, its chunks are rebuilt on the others. If they do not fit
+// there, answers wait until another node joins.
 #pragma once
 
 #include "coord/cluster.h"
@@ -32,7 +32,7 @@ struct RecoveryReport {
 
 class Recovery {
 public:
-    explicit Recovery(Cluster & cluster) : cluster_(cluster) {}
+    Recovery(Cluster & cluster, const Manifest & manifest) : cluster_(cluster), manifest_(manifest) {}
 
     // All of these belong to the thread that drives the cluster.
     void    start(const Plan & plan);
@@ -43,7 +43,8 @@ public:
     // Any thread, after start(). Takes the given chunks away from their nodes, in
     // the middle of a step if one is running, and returns when answers continue.
     // Naming the node that already has the chunk throws away its state and
-    // rebuilds it there. Throws std::invalid_argument for unknown names.
+    // rebuilds it there. Throws std::invalid_argument for unknown names. Does not
+    // check memory.
     RecoveryReport move(const std::map<uint16_t, std::string> & to);
 
 private:
@@ -54,13 +55,15 @@ private:
 
     template <typename F> auto guarded(F && f);  // tells waiting move() calls about a fatal error
     void           run_moves();
+    void           heal();  // after NodeLost: returns when the cluster is whole again
     RecoveryReport recover(const std::vector<std::string> & owners);
-    size_t         replay(uint16_t chunk);
+    size_t         replay();
     void           verify(const std::map<std::string, Ack> & acks, bool rebuilt_too) const;
 
     Cluster &                          cluster_;
     Plan                               plan_;
-    std::map<std::string, std::string> addresses_;  // by node; fixed after start()
+    const Manifest                     manifest_;
+    std::vector<ChunkNeed>             needs_;
     std::vector<ChunkState>            chunks_;
     std::vector<std::vector<int32_t>>  tokens_;     // committed tokens of each sequence
 

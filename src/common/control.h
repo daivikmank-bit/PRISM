@@ -14,8 +14,11 @@ struct Manifest {
         std::string path;
         uint64_t    bytes;
         std::string sha256;
+        uint64_t    memory_bytes;        // weights it uses while running
+        uint64_t    kv_bytes_per_token;  // for all its layers
     };
     std::string        source;  // file name of the model that was split
+    uint32_t           n_embd = 0;
     std::vector<Chunk> chunks;
 
     std::vector<std::string> hashes() const;
@@ -26,7 +29,8 @@ struct Hello {
     std::string              node;
     std::string              address;  // HOST:PORT where other nodes reach this one
     std::string              build;    // must be the same text on every node
-    uint64_t                 ram_bytes = 0;
+    uint64_t                 ram_bytes    = 0;
+    uint64_t                 memory_bytes = 0;  // how much of it PRISM may fill
     uint64_t                 epoch     = 0;  // newest plan this process has seen
     std::vector<std::string> chunks;         // SHA-256 of each chunk file, from the manifest
 };

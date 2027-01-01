@@ -193,7 +193,7 @@ PLAN goes out in step 3, not at the end: nodes must know the new epoch to reject
 
 **Committed position:** the highest position whose `LOGITS` the coordinator has received. The newest sampled token sits one position later and has not been through the model yet, so it is fed again on resume. A prompt piece commits the same way, which covers a crash in the middle of a prompt.
 
-**Step 3, who gets a chunk:** first the survivor that already runs a neighbouring chunk, which avoids an extra network hop and log; otherwise the one with the most free memory. Only choose nodes where the chunk, its KV cache and its logs fit, and recount after each placement.
+**Step 3, who gets a chunk [Repo]:** first a spare node without any chunk; then the survivor that already runs a neighbouring chunk, which avoids an extra network hop and log; otherwise the one with the most memory left. Only choose nodes where the chunk, its KV cache and its logs fit, and recount after each placement. Each worker states a fixed limit (`--memory`, 70% of its RAM by default), because free memory changes from second to second. Compute buffers are not counted, so the limit must leave room for them.
 
 **Step 4 is easy to forget.** At the moment of failure, earlier stages may already have processed a token that later stages never saw. Use `llama_memory_seq_rm` to trim them back. A log that is not trimmed would replay that token twice.
 
@@ -266,7 +266,7 @@ A node runs several chunks, not always neighbouring ones after a recovery, so ea
 | Type | Direction | Purpose |
 |---|---|---|
 | `HELLO` | node → coordinator | Node ID, RAM, CPU flags, commit, chunk hashes. **Refuse mismatched builds.** Not checked against the epoch; it reports the newest epoch the node has seen, and the coordinator starts above all of them, because workers outlive it |
-| `HEARTBEAT` | node → coordinator | Liveness, on its own connection. Not checked against the epoch: a node declared dead is refused by name. Free memory and queue depth are still to be added |
+| `HEARTBEAT` | node → coordinator | Liveness, on its own connection. Not checked against the epoch: a node declared dead is refused by name. Free memory and queue depth are still to be added for the dashboard |
 | `PLAN` | coordinator → node | New epoch and chunk assignment |
 | `TOKENS` | coordinator → first stage | Token IDs for one batch |
 | `ACT` | stage → stage | Activations for one batch |
@@ -299,6 +299,7 @@ PRISM/                         # * = not written yet
   dashboard/*                  # plain HTML/JS polling /metrics
   tests/      test_protocol  test_network  test_cluster  test_scheduler  test_parity
               test_end_to_end.py  test_http.py  test_recovery.py
+              test_failover.py
   bench/      prompts.jsonl  run.py*  results/*
 ```
 
@@ -321,7 +322,7 @@ public:
 
 Each week ends with a gate. If a gate fails, fix it before moving on.
 
-**Progress, 1 Jan 2027:** the code for weeks 1 to 4, 6 and 8 is written, and those gates pass on one machine. Week 4: two worker processes on loopback TCP gave the same tokens and logits as the unsplit Qwen2.5-1.5B (Q4_K_M, 8 chunks) on the 20 prompts in `bench/prompts.jsonl`. Week 6: 4 and 8 simultaneous HTTP users each got exactly the tokens and logits of their prompt alone. Batching did not raise the total speed there (25.0 tokens/s with 1 user, 24.0 with 8), so more throughput has to come from week 7, and that can only be measured on separate laptops. The week 3 split gate passes on the same model in one process. Week 8: with 4 workers and 8 users, 61 rebuilds requested in the middle of answers (58 with unfinished work to roll back) left every token and logit unchanged. The activation log took 15.5 to 17.9 MB where the formula says 15.8. **Recovery speed is now the main worry**, see section 12. Still open: week 5 (14B, 4 nodes) and **real laptops**. Nothing has crossed a real network yet, so repeat the week 4 gate on two laptops before week 5. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
+**Progress, 1 Jan 2027:** the code for weeks 1 to 4, 6, 8 and 9 is written, and those gates pass on one machine. Week 4: two worker processes on loopback TCP gave the same tokens and logits as the unsplit Qwen2.5-1.5B (Q4_K_M, 8 chunks) on the 20 prompts in `bench/prompts.jsonl`. Week 6: 4 and 8 simultaneous HTTP users each got exactly the tokens and logits of their prompt alone. Batching did not raise the total speed there (25.0 tokens/s with 1 user, 24.0 with 8), so more throughput has to come from week 7, and that can only be measured on separate laptops. The week 3 split gate passes on the same model in one process. Week 8: with 4 workers and 8 users, 61 rebuilds requested in the middle of answers (58 with unfinished work to roll back) left every token and logit unchanged. The activation log took 15.5 to 17.9 MB where the formula says 15.8. Week 9: worker processes were killed or frozen 35 times while 8 users were answered by the 1.5B model, and 51 times on the tiny one, often two at once or one during the repair of another. All answers stayed identical. With one user and 1,024 tokens of context, the pause was 4.2 s after a kill and 5.9 s after a freeze, which takes about 2 s longer to notice. Nearly all the rest is replay. **Recovery speed is now the main worry**, see section 12. Chunks are never moved back when a node returns, so after several failures a few nodes do all the work (rebalancing, week 11). Still open: week 5 (14B, 4 nodes) and **real laptops**. Nothing has crossed a real network yet, so repeat the week 4 gate on two laptops before week 5. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
 
 | Week | Build | Gate |
 |---|---|---|
@@ -399,7 +400,7 @@ Report the median and p95 of at least 10 runs. Record laptop models, RAM, build 
 |---|---|---|
 | C++ learning curve eats the schedule | High | Shared weeks 1–3; small interfaces; run AddressSanitizer in CI from week 2 |
 | Memory too tight on 8 GB laptops | High | Measure in week 5; lower the user cap; get at least two 16 GB laptops |
-| Replay is too slow at 14B. On an Apple M4, 1.5B in `exact` mode reads prompts at only 46–62 tokens/s, against 114 without it **[Tested]**. Scaled by file size, one lost node with two 14B chunks needs roughly 40 s per 1,000 tokens of context, added up over all users **[Estimate]** | High | Measure in week 5, before building on it. Then: replay chunks on different nodes at the same time, use bigger replay batches, lower the context cap, or give up bit-exactness openly |
+| Replay is too slow at 14B. On an Apple M4, 1.5B in `exact` mode reads prompts at only 46–62 tokens/s, against 114 without it **[Tested]**. Scaled by file size, one lost node with two 14B chunks needs roughly 40 s per 1,000 tokens of context, added up over all users **[Estimate]** | High | Measure in week 5, before building on it. Chunks on different nodes already replay at the same time. Then: use bigger replay batches, lower the context cap, or give up bit-exactness openly |
 | `exact` mode makes prompts or generation too slow (generation was no slower on the M4) | Medium | Measure in week 5. If it is, give up bit-exactness openly, and compare tokens instead |
 | Mixed CPUs break parity | Medium | Identical flags; `HELLO` refuses mismatches |
 | Race conditions during recovery | High | One coordinator thread owns all plan changes; epochs on every message |

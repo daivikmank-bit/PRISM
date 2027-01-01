@@ -24,7 +24,7 @@ static ClusterConfig config() {
 }
 
 static Hello hello(const std::string & node, const std::string & build = "build", uint64_t epoch = 0) {
-    return Hello{node, "127.0.0.1:1", build, 1, epoch, kHashes};
+    return Hello{node, "127.0.0.1:1", build, 2, 1, epoch, kHashes};
 }
 
 struct FakeWorker {
@@ -110,6 +110,29 @@ static void what_to_rebuild() {
     CHECK(rebuilt("AABbCCDD", "AABBCCDD") == "..##....");  // lost in place
     CHECK(rebuilt("aaaa", "AABB") == "####");              // the first plan
     CHECK(throws([] { chunks_to_rebuild({{"A", true, true}}, {}); }));
+}
+
+// Owners as letters, '.' for a chunk without one. Each chunk needs 10, and 1 more
+// if the next one is on another node. Returns "" if the chunks do not fit.
+static std::string placed(const std::string & owners, const std::vector<NodeInfo> & nodes) {
+    std::vector<std::string> in;
+    for (const char c : owners) in.push_back(c == '.' ? "" : std::string(1, c));
+    std::string out;
+    for (const auto & o : place_chunks(in, nodes, std::vector<ChunkNeed>(in.size(), {10, 1}))) out += o;
+    return out;
+}
+
+static void where_lost_chunks_go() {
+    const auto n = [](const char * id, uint64_t memory) { return NodeInfo{id, "", memory}; };
+    CHECK(placed("AABB..DD", {n("A", 40), n("B", 40), n("D", 40)}) == "AABBBDDD");        // one to each neighbour
+    CHECK(placed("AABB..DD", {n("A", 40), n("B", 40), n("D", 40), n("E", 40)}) == "AABBEEDD");  // a spare takes both
+    CHECK(placed("AABB..DD", {n("A", 40), n("B", 21), n("D", 40)}) == "AABBDDDD");        // B is full
+    CHECK(placed("AABB..DD", {n("A", 40), n("B", 21), n("D", 30)}) == "AABBADDD");        // and D has room for one
+    CHECK(placed("AABB..DD", {n("A", 42), n("B", 21), n("D", 29)}) == "AABBAADD");        // B and D are full
+    CHECK(placed("AABB..DD", {n("A", 31), n("B", 21), n("D", 30)}).empty());              // one chunk fits nowhere
+    CHECK(placed("AABB..DD", {n("A", 5), n("B", 32), n("D", 32)}) == "AABBBDDD");         // A was over its limit before
+    CHECK(placed("..", {n("A", 11), n("B", 10)}) == "AB" && placed("..", {n("A", 10), n("B", 11)}) == "BA");  // the log decides
+    CHECK(placed("........", {n("A", 1000)}) == "AAAAAAAA" && placed("....", {}).empty());
 }
 
 static void planner() {
@@ -245,12 +268,60 @@ static void faults_are_reported() {
     CHECK(has(run_with(Fault::SKIPS_CHUNK, epoch), "node b did not load chunk 2"));
 }
 
+// Both deaths must be known before a new plan is made, and a node that joins
+// while the cluster runs is a spare, even under the name of a dead one.
+static void several_deaths_and_a_late_join() {
+    Listener          listener(0);
+    std::atomic<bool> dead{false}, joined{false}, stop{false};
+    std::thread       workers([&] {
+        std::vector<std::unique_ptr<FakeWorker>> w;
+        std::vector<std::thread>                 beats;
+        std::atomic<bool>                        quiet{false};
+        for (const char * id : {"a", "b", "c"}) {
+            w.push_back(std::make_unique<FakeWorker>(listener.port(), hello(id)));
+            CHECK(w.back()->recv().type() == MsgType::ACK);
+            beats.push_back(heartbeats(listener.port(), id, std::string(id) == "a" ? stop : quiet));
+        }
+        for (size_t i = 0; i < 3; ++i) w[i]->ack(w[i]->recv(), Ack{{{uint16_t(i), {-1}, {}}}});
+        quiet = true;  // b and c fall silent together
+        while (!dead) std::this_thread::sleep_for(Millis(5));
+        FakeWorker again(listener.port(), hello("b", "build", 9));
+        CHECK(again.recv().type() == MsgType::ACK);
+        beats.push_back(heartbeats(listener.port(), "b", stop));
+        joined = true;
+        w[0]->ack(w[0]->recv(), Ack{{{0, {-1}, {}}}});
+        again.ack(again.recv(), Ack{{{1, {-1}, {}}, {2, {-1}, {}}}});
+        while (!stop) std::this_thread::sleep_for(Millis(5));
+        for (auto & t : beats) t.join();
+    });
+    {
+        Cluster cluster(listener, kHashes, config());
+        Plan    plan;
+        plan.chunks = spread_evenly(3, cluster.wait_for_nodes(3, kWait));
+        cluster.change_plan(plan);
+        std::set<std::string> lost;
+        while (lost.size() < 2) {
+            try { cluster.idle(Millis(10)); } catch (const NodeLost &) { for (const auto & id : cluster.take_lost()) lost.insert(id); }
+        }
+        CHECK(lost == (std::set<std::string>{"b", "c"}) && cluster.nodes().size() == 1);
+        dead = true;
+        while (cluster.nodes().size() < 2) cluster.idle(Millis(10));
+        plan.chunks[2] = plan.chunks[1];
+        cluster.change_plan(plan);
+        CHECK(cluster.epoch() == 10);  // above what the returning node had seen
+        stop = true;
+        workers.join();
+    }
+}
+
 int main() {
     json_bodies();
     planner();
     what_to_rebuild();
+    where_lost_chunks_go();
     queue_blocks_and_closes();
     unsuitable_nodes_are_refused();
     faults_are_reported();
+    several_deaths_and_a_late_join();
     std::puts("cluster: ok");
 }

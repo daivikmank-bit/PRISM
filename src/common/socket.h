@@ -5,12 +5,16 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 
 namespace prism {
 
 using Millis = std::chrono::milliseconds;
+
+// Asked about every 20 ms while a call waits; true ends the call like a timeout.
+using GiveUp = std::function<bool()>;
 
 class Fd {
 public:
@@ -41,7 +45,7 @@ public:
     // The deadline matters: a peer that lost power never closes its socket, so
     // an unbounded send would block this node for ever. After any result other
     // than OK a send may be incomplete; close the connection.
-    IoStatus send(const Message & msg, Millis timeout);
+    IoStatus send(const Message & msg, Millis timeout, const GiveUp & give_up = {});
     IoStatus recv(Message & out, Millis timeout);  // TIMEOUT is safe to retry
 
     const std::string & error() const { return decoder_.error(); }
@@ -65,6 +69,6 @@ private:
     uint16_t port_ = 0;
 };
 
-Fd connect_to(const std::string & host, uint16_t port, Millis timeout);  // throws on failure
+Fd connect_to(const std::string & host, uint16_t port, Millis timeout, const GiveUp & give_up = {});  // throws on failure
 
 }  // namespace prism

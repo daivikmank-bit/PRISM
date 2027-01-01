@@ -149,6 +149,7 @@ void Worker::serve(Session & s) {
     hello.address   = cfg_.listen_host + ":" + std::to_string(listener_.port());
     hello.build     = cfg_.build;
     hello.ram_bytes = uint64_t(sysconf(_SC_PHYS_PAGES)) * uint64_t(sysconf(_SC_PAGESIZE));
+    hello.memory_bytes = cfg_.memory_bytes ? cfg_.memory_bytes : hello.ram_bytes / 10 * 7;
     hello.epoch     = gate_.current();
     hello.chunks    = manifest_.hashes();
     reply(s, make_control(MsgType::HELLO, 0, to_json(hello)));
@@ -314,15 +315,18 @@ void Worker::replay(Session & s, const Message & request) {
 void Worker::send_to(Session & s, const Assignment & node, const Message & msg) {
     const std::string what = "cannot send to node " + node.node + " at " + node.address;
     auto &            peer = s.peers[node.address];
+    // A machine without power never answers. Once the coordinator has a new plan
+    // there is no point in waiting for it, and every survivor is needed.
+    const GiveUp outdated = [&] { return s.newest_epoch > msg.hdr.epoch; };
     if (!peer) {
         const auto [host, port] = Args::parse_address(node.address);
         try {
-            peer = std::make_unique<Connection>(connect_to(host, port, kConnect));
+            peer = std::make_unique<Connection>(connect_to(host, port, kConnect, outdated));
         } catch (const std::runtime_error & e) {
             throw PeerUnreachable(what + ": " + e.what());
         }
     }
-    if (peer->send(msg, cfg_.send_timeout) != IoStatus::OK) {
+    if (peer->send(msg, cfg_.send_timeout, outdated) != IoStatus::OK) {
         s.peers.erase(node.address);
         throw PeerUnreachable(what);
     }

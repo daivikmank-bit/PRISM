@@ -1,4 +1,5 @@
 """Starts PRISM processes for the tests that need a whole cluster."""
+import atexit
 import http.client
 import json
 import re
@@ -31,15 +32,17 @@ class Coordinator:
         self.log = tempfile.NamedTemporaryFile("w+", suffix=".log")
         self.p = subprocess.Popen([bin_dir / "prism_coord", "--listen", listen, "--shards", shards, "--nodes", str(nodes), *map(str, extra)],
                                   stdout=subprocess.PIPE, stderr=self.log)
+        atexit.register(self.p.kill)  # also if the test fails
         self.address = self.wait_for(r"listening on (\S+)")
 
     def text(self) -> str:
         return Path(self.log.name).read_text()
 
-    def wait_for(self, pattern: str) -> str:
+    def wait_for(self, pattern: str, after: int = 0) -> str:
+        """Waits for a log line; `after` skips that much of the log."""
         end = time.time() + 60
         while time.time() < end:
-            if m := re.search(pattern, self.text()):
+            if m := re.search(pattern, self.text()[after:]):
                 return m[1] if m.groups() else m[0]
             if self.p.poll() is not None:
                 break
@@ -56,11 +59,15 @@ class Coordinator:
         self.p.communicate()
 
 
+def start_worker(bin_dir: Path, shards: str, address: str, i: int, *extra) -> subprocess.Popen:
+    return subprocess.Popen([bin_dir / "prism_worker", "--id", f"node{i}", "--coord", address, "--listen", "127.0.0.1:0", "--shards", shards,
+                             "--threads", "2", *map(str, extra)])  # CI machines have few cores
+
+
 @contextmanager
-def workers(bin_dir: Path, shards: str, address: str, n: int):
-    ps = [subprocess.Popen([bin_dir / "prism_worker", "--id", f"node{i}", "--coord", address, "--listen", "127.0.0.1:0", "--shards", shards,
-                            "--threads", "2"])  # CI machines have few cores
-          for i in range(n)]
+def workers(bin_dir: Path, shards: str, address: str, n: int, *extra):
+    """The caller may replace entries of the list with new processes."""
+    ps = [start_worker(bin_dir, shards, address, i, *extra) for i in range(n)]
     try:
         yield ps
         assert all(p.poll() in (None, -signal.SIGKILL) for p in ps), "a worker exited by itself"

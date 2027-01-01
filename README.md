@@ -6,11 +6,10 @@ answers going when a laptop is switched off mid-sentence. The design is in
 
 **Status:** a model can be split over several worker processes connected by TCP,
 and serves several users at once over HTTP. Each answer has the same tokens and
-logits as that prompt alone on the unsplit model. Chunks can lose their state
-and be rebuilt on another worker in the middle of answers, which stay exact (plan
-week 8), but only on request. If a worker really dies, every user still gets an
-error and the coordinator stops; recovering by itself is plan week 9. So far
-everything has only run on one machine.
+logits as that prompt alone on the unsplit model. When a worker dies in the
+middle of an answer, its chunks are rebuilt on the others and the answer goes on,
+still exact (plan week 9). If the coordinator dies, everything stops. So far this
+has only run on one machine, never on separate laptops.
 
 ## Build and test
 
@@ -60,6 +59,11 @@ build/prism_coord --listen 192.168.1.10:7000 --shards shards/ --nodes 2 --http 1
 # on each worker
 build/prism_worker --id laptop1 --coord 192.168.1.10:7000 --listen 192.168.1.11:7001 --shards shards/
 ```
+
+If a worker is lost, the coordinator moves its chunks to workers with enough
+memory, by default 70% of the RAM; change that with `--memory MB`. If nothing
+fits, answers pause until a worker joins. A repaired worker can simply be started
+again: it waits as a spare for the next failure.
 
 Workers keep running and join the next coordinator by themselves. A worker is
 refused if its shard files or its build (llama.cpp commit, flags, compiler

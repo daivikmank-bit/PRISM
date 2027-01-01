@@ -3,8 +3,8 @@
 
 Week 6 gate: many users at once over HTTP, two worker processes, and every
 answer is the same, logit for logit, as that prompt alone on the unsplit model.
-Without a prompt file it also checks the admission cap, clients that hang up,
-bad requests and a worker that dies mid-answer.
+Without a prompt file it also checks the admission cap, clients that hang up and
+bad requests. Workers that die are in test_failover.py.
 """
 import http.client
 import json
@@ -118,30 +118,13 @@ def full_and_hang_up() -> None:
     print("full: refused with 429; clients that hang up free their place", flush=True)
 
 
-def dead_worker(busy: bool) -> None:
-    c = serve(2, "--ctx", 16000)
-    with workers(BIN, SHARDS, c.address, 2) as ps:
-        api = api_of(c)
-        streams = [start_long(api) for _ in range(3)] if busy else []
-        ps[1].kill()
-        for s in streams:
-            last = list(s)[-1]
-            assert "lost node node1" in last["error"]["message"], last
-        c.p.wait(timeout=10)
-        assert c.p.returncode == 1 and "stopped: lost node node1" in c.text(), c.text()
-        c.stop()
-    print(f"worker killed while {'busy: every user got an error' if busy else 'idle: noticed'}", flush=True)
-
-
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         if len(sys.argv) > 4:
             many_users(Path(tmp), parse(Path(sys.argv[4]).read_text()), 24, (1, 4, 8))
         else:
             many_users(Path(tmp), tiny_prompts(), 64, (1, 4, 8, 12))  # with 12, four have to wait
-            with ThreadPoolExecutor() as pool:
-                for job in [pool.submit(full_and_hang_up), pool.submit(dead_worker, True), pool.submit(dead_worker, False)]:
-                    job.result()
+            full_and_hang_up()
     print("http: ok")
 
 

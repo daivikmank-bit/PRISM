@@ -1,5 +1,6 @@
 #include "common/socket.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
@@ -24,14 +25,14 @@ using Clock = std::chrono::steady_clock;
 
 // Returns false on timeout. Errors and hang-ups count as ready: the next
 // read or write reports them.
-bool wait_for(int fd, short events, Clock::time_point deadline) {
+bool wait_for(int fd, short events, Clock::time_point deadline, const GiveUp & give_up = {}) {
     for (;;) {
-        const auto left = std::chrono::duration_cast<Millis>(deadline - Clock::now()).count();
+        const auto left = std::max<long long>(0, std::chrono::duration_cast<Millis>(deadline - Clock::now()).count());
         pollfd p{fd, events, 0};
-        const int r = ::poll(&p, 1, left > 0 ? static_cast<int>(left) : 0);
+        const int r = ::poll(&p, 1, static_cast<int>(give_up ? std::min(left, 20LL) : left));
         if (r > 0) return true;
-        if (r == 0) return false;
-        if (errno != EINTR) throw_errno("poll");
+        if (r < 0 && errno != EINTR) throw_errno("poll");
+        if (r == 0 && (!give_up || left == 0 || give_up())) return false;
     }
 }
 
@@ -62,7 +63,7 @@ void Fd::reset() {
 
 Connection::Connection(Fd fd) : fd_(std::move(fd)) { configure(fd_.get()); }
 
-IoStatus Connection::send(const Message & msg, Millis timeout) {
+IoStatus Connection::send(const Message & msg, Millis timeout, const GiveUp & give_up) {
     const auto bytes    = encode(msg);
     const auto deadline = Clock::now() + timeout;
     size_t     sent     = 0;
@@ -71,7 +72,7 @@ IoStatus Connection::send(const Message & msg, Millis timeout) {
         if (n > 0) {
             sent += static_cast<size_t>(n);
         } else if (n < 0 && would_block()) {
-            if (!wait_for(fd_.get(), POLLOUT, deadline)) return IoStatus::TIMEOUT;
+            if (!wait_for(fd_.get(), POLLOUT, deadline, give_up)) return IoStatus::TIMEOUT;
         } else {
             return IoStatus::CLOSED;
         }
@@ -134,7 +135,7 @@ IoStatus Listener::accept(Fd & out, Millis timeout) {
     }
 }
 
-Fd connect_to(const std::string & host, uint16_t port, Millis timeout) {
+Fd connect_to(const std::string & host, uint16_t port, Millis timeout, const GiveUp & give_up) {
     addrinfo hints{};
     hints.ai_family   = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
@@ -151,7 +152,7 @@ Fd connect_to(const std::string & host, uint16_t port, Millis timeout) {
     if (r == 0) return fd;
     if (errno != EINPROGRESS) throw_errno("connect to " + host);
 
-    if (!wait_for(fd.get(), POLLOUT, Clock::now() + timeout)) {
+    if (!wait_for(fd.get(), POLLOUT, Clock::now() + timeout, give_up)) {
         throw std::runtime_error("connect to " + host + ": timed out");
     }
     int       err = 0;

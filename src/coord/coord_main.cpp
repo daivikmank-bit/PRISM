@@ -25,7 +25,7 @@ static const char * kUsage =
     "       [--seqs 8]     requests running at once\n"
     "       [--piece 128]  most tokens in one step\n";
 
-// Runs until a node is lost: surviving that is plan week 9.
+// Runs until something fails that recovery cannot repair.
 static void serve_http(const Args & args, const GenerateConfig & gen, const Manifest & manifest, const Tokenizer & tok, Recovery & recovery) {
     SchedulerConfig cfg;
     cfg.n_seq     = gen.n_seq;
@@ -74,7 +74,7 @@ static void serve(const Args & args) {
     plan.n_ctx_per_seq = gen.n_ctx;
     plan.n_batch       = gen.n_piece;
     plan.chunks        = spread_evenly(manifest.chunks.size(), cluster.wait_for_nodes(n_nodes, Millis(600000)));
-    Recovery recovery(cluster);
+    Recovery recovery(cluster, manifest);
     recovery.start(plan);
 
     if (http) return serve_http(args, gen, manifest, tok, recovery);

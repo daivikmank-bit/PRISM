@@ -27,6 +27,7 @@ struct WorkerConfig {
     std::string shard_dir;
     std::string build;            // see Hello::build
     int         n_threads = 4;
+    uint64_t    memory_bytes = 0;  // most that chunks may use; 0 = 70% of the RAM
     Millis      heartbeat{500};
     Millis      send_timeout{10000};
 };

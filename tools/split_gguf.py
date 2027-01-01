@@ -51,7 +51,8 @@ def shard_name(name: str, first: int, end: int, is_last: bool) -> str | None:
     raise ValueError(f"unexpected tensor {name}: refusing to drop it silently")
 
 
-def write_shard(reader: gguf.GGUFReader, arch: str, path: Path, first: int, end: int, is_last: bool) -> None:
+def write_shard(reader: gguf.GGUFReader, arch: str, path: Path, first: int, end: int, is_last: bool) -> int:
+    """Returns how many bytes of weights the chunk really uses when it runs."""
     writer = gguf.GGUFWriter(path, arch)
     for field in reader.fields.values():
         # The writer adds the architecture and the GGUF.* fields itself.
@@ -70,6 +71,10 @@ def write_shard(reader: gguf.GGUFReader, arch: str, path: Path, first: int, end:
     for _, t in kept:
         writer.write_tensor_data(t.data)
     writer.close()
+    # Most chunks carry token_embd only because the graph builder wants it to exist.
+    names = {name for name, _ in kept}
+    embd_used = first == 0 or (is_last and "output.weight" not in names)
+    return sum(int(t.data.nbytes) for name, t in kept if embd_used or name != "token_embd.weight")
 
 
 def sha256(path: Path) -> str:
@@ -88,14 +93,21 @@ def split(model: Path, out_dir: Path, chunks: int | None = None, ranges: str | N
     n_layer = reader.fields[f"{arch}.block_count"].contents()
     plan = parse_ranges(ranges, n_layer) if ranges else even_ranges(n_layer, chunks or 8)
 
+    def number(key: str) -> int:
+        return int(reader.fields[f"{arch}.{key}"].contents())
+
+    n_embd = number("embedding_length")
+    kv_per_layer = 2 * 2 * number("attention.head_count_kv") * (n_embd // number("attention.head_count"))  # K and V in fp16
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest = {"source": model.name, "source_sha256": sha256(model), "arch": arch, "n_layer": n_layer, "chunks": []}
+    manifest = {"source": model.name, "source_sha256": sha256(model), "arch": arch, "n_layer": n_layer, "n_embd": n_embd, "chunks": []}
     for i, (first, end) in enumerate(plan):
         path = out_dir / f"chunk-{i:02d}.gguf"
-        write_shard(reader, arch, path, first, end, is_last=end == n_layer)
+        used = write_shard(reader, arch, path, first, end, is_last=end == n_layer)
         manifest["chunks"].append({
             "index": i, "file": path.name, "first_layer": first, "end_layer": end,
             "bytes": path.stat().st_size, "sha256": sha256(path),
+            "memory_bytes": used, "kv_bytes_per_token": kv_per_layer * (end - first),
         })
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest

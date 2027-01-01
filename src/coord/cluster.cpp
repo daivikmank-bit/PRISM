@@ -72,13 +72,11 @@ void Cluster::read_loop(std::shared_ptr<Peer> peer) {
 }
 
 std::string Cluster::refusal(const Hello & hello) const {
-    if (!in_plan_.empty()) return "the cluster is already running";
     if (nodes_.count(hello.node)) return "a node called " + hello.node + " has already joined";
     if (hello.chunks != chunk_hashes_) return "its chunk files differ from the coordinator's manifest";
     // Different builds round differently, which breaks token-exact results.
-    if (!nodes_.empty() && hello.build != nodes_.begin()->second.hello.build) {
-        return "its build differs from node " + nodes_.begin()->first + "\n  this node: " + hello.build
-             + "\n  " + nodes_.begin()->first + ": " + nodes_.begin()->second.hello.build;
+    if (!build_.empty() && hello.build != build_) {
+        return "its build differs from the other nodes\n  this node: " + hello.build + "\n  the others: " + build_;
     }
     return "";
 }
@@ -101,25 +99,48 @@ void Cluster::admit(const std::shared_ptr<Peer> & peer, const Message & msg) {
     }
     members_.join(id, Clock::now());
     nodes_[id] = Node{peer, hello};
-    log_line("node " + id + " joined from " + hello.address + ", " + std::to_string(hello.ram_bytes >> 20) + " MB RAM");
+    if (build_.empty()) build_ = hello.build;
+    log_line("node " + id + " joined from " + hello.address + ", " + std::to_string(hello.memory_bytes >> 20) + " of "
+             + std::to_string(hello.ram_bytes >> 20) + " MB RAM for chunks");
     if (peer->conn.send(make_control(MsgType::ACK, 0), cfg_.send_timeout) != IoStatus::OK) {
         members_.disconnected(id);
         remove(id, "cannot send to it");
     }
 }
 
-// Forgets a dead node. Throws if the current plan needs it.
+// Forgets a dead node. check_lost() then reports it if it had the current plan.
 void Cluster::remove(const std::string & id, const std::string & how) {
     const auto it = nodes_.find(id);
     if (it == nodes_.end()) return;
     it->second.peer->drop = true;
     nodes_.erase(it);
     log_line("lost node " + id + ": " + how);
-    if (in_plan_.count(id)) throw NodeLost(id, how);
+    if (in_plan_.count(id)) lost_[id] = how;
+}
+
+void Cluster::check_lost() const {
+    if (lost_.empty()) return;
+    std::string what;
+    for (const auto & [id, how] : lost_) what += (what.empty() ? "lost node " : ", lost node ") + id + ": " + how;
+    throw NodeLost(what);
+}
+
+std::set<std::string> Cluster::take_lost() {
+    std::set<std::string> out;
+    for (const auto & entry : lost_) out.insert(entry.first);
+    lost_.clear();
+    return out;
+}
+
+std::vector<NodeInfo> Cluster::nodes() const {
+    std::vector<NodeInfo> out;
+    for (const auto & [id, node] : nodes_) out.push_back({id, node.hello.address, node.hello.memory_bytes});
+    return out;
 }
 
 bool Cluster::next(Message & out, std::string & from, Millis timeout) {
     for (const auto & id : members_.sweep(Clock::now())) remove(id, "no heartbeat");
+    check_lost();
     if (!suspicion_.empty() && Clock::now() >= suspicion_ends_) throw std::runtime_error(suspicion_);
 
     Event e;
@@ -133,6 +154,7 @@ bool Cluster::next(Message & out, std::string & from, Millis timeout) {
     if (e.closed) {
         members_.disconnected(id);
         remove(id, e.why);
+        check_lost();
         return false;
     }
     if (e.msg.hdr.epoch != epoch_) {
@@ -168,10 +190,12 @@ std::vector<Assignment> Cluster::wait_for_nodes(size_t count, Millis timeout) {
 }
 
 void Cluster::send(const std::string & id, const Message & msg) {
+    check_lost();
     const IoStatus s = nodes_.at(id).peer->conn.send(msg, cfg_.send_timeout);
     if (s == IoStatus::OK) return;
     members_.disconnected(id);
     remove(id, s == IoStatus::TIMEOUT ? "it stopped reading" : "connection closed");
+    check_lost();
 }
 
 std::map<std::string, Ack> Cluster::ask_all(MsgType type, const std::string & body, Millis timeout) {
@@ -202,9 +226,12 @@ std::map<std::string, Ack> Cluster::ask_all(MsgType type, const std::string & bo
 
 std::map<std::string, Ack> Cluster::change_plan(const Plan & plan) {
     if (plan.chunks.size() != chunk_hashes_.size()) throw std::invalid_argument("the plan does not cover every chunk");
+    check_lost();
     for (const auto & c : plan.chunks) {
         if (!nodes_.count(c.node)) throw std::runtime_error("the plan uses node " + c.node + ", which is not connected");
     }
+    in_plan_.clear();
+    replays_.clear();
     // Workers outlive the coordinator, so start above every epoch they have seen.
     for (const auto & [id, node] : nodes_) {
         epoch_ = std::max(epoch_, node.hello.epoch);
@@ -242,7 +269,7 @@ TopRows Cluster::step(const std::vector<TokenRef> & refs, const std::vector<int3
     throw std::runtime_error("timed out waiting for logits");
 }
 
-void Cluster::replay(uint16_t chunk, const std::vector<ReplayRequest::Rows> & rows, const std::vector<std::vector<int32_t>> & tokens) {
+uint64_t Cluster::begin_replay(uint16_t chunk, const std::vector<ReplayRequest::Rows> & rows, const std::vector<std::vector<int32_t>> & tokens) {
     Message msg;
     if (chunk == 0) {
         std::vector<TokenRef> refs;
@@ -260,15 +287,24 @@ void Cluster::replay(uint16_t chunk, const std::vector<ReplayRequest::Rows> & ro
     }
     msg.hdr.batch_id = ++batch_id_;
     send(plan_.chunks.at(chunk == 0 ? 0 : chunk - 1u).node, msg);
+    replays_[batch_id_] = plan_.chunks.at(chunk).node;
+    return batch_id_;
+}
 
+uint64_t Cluster::finish_replay() {
+    Message     msg;
     const auto  deadline = Clock::now() + cfg_.step_timeout;
     std::string from;
     while (Clock::now() < deadline) {
         if (!next(msg, from, until(deadline))) continue;
-        if (msg.type() == MsgType::ACK && msg.hdr.batch_id == batch_id_ && from == plan_.chunks.at(chunk).node) return;
+        const auto it = replays_.find(msg.hdr.batch_id);
+        if (msg.type() == MsgType::ACK && it != replays_.end() && it->second == from) {
+            replays_.erase(it);
+            return msg.hdr.batch_id;
+        }
         log_line("ignored an unexpected message from node " + from);
     }
-    throw std::runtime_error("timed out replaying chunk " + std::to_string(chunk));
+    throw std::runtime_error("timed out waiting for a replay");
 }
 
 void Cluster::end_seq(int32_t seq) {
@@ -281,10 +317,10 @@ void Cluster::end_seq(int32_t seq) {
     }
 }
 
-void Cluster::idle() {
+void Cluster::idle(Millis wait) {
     Message     msg;
     std::string from;
-    if (next(msg, from, Millis(0))) log_line("ignored an unexpected message from node " + from);
+    if (next(msg, from, wait)) log_line("ignored an unexpected message from node " + from);
 }
 
 }  // namespace prism

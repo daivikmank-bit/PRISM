@@ -50,6 +50,13 @@ static void send_to_stuck_peer_times_out() {
     CHECK(listener.accept(peer, kWait) == IoStatus::OK);
     const std::vector<float> rows(16 << 20);
     CHECK(conn.send(make_rows(MsgType::ACT, 0, 1, 0, {{0, 0}}, 16 << 20, rows), Millis(200)) == IoStatus::TIMEOUT);
+
+    // Nor may it hold up a node that has better things to do by now.
+    Connection again(connect_to("127.0.0.1", listener.port(), kWait));
+    const auto t0      = Clock::now();
+    const auto give_up = [&] { return Clock::now() - t0 > Millis(100); };
+    CHECK(again.send(make_rows(MsgType::ACT, 0, 1, 0, {{0, 0}}, 16 << 20, rows), kWait, give_up) == IoStatus::TIMEOUT);
+    CHECK(Clock::now() - t0 < Millis(2000));
 }
 
 static void membership_rules() {

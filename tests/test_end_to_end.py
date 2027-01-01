@@ -3,10 +3,9 @@
 
 Week 4 gate: worker processes connected over TCP give the same tokens, and the
 same logit for each of them, as the unsplit model in one process. It also checks
-that losing a worker ends the run with an error instead of a hang.
+that a run survives losing a worker, and how quickly that is noticed.
 """
 import json
-import re
 import signal
 import sys
 import tempfile
@@ -16,7 +15,7 @@ from pathlib import Path
 from cluster_tools import Coordinator, single, tiny_prompts, workers
 
 BIN, MODEL, SHARDS = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-MAX_TOKENS = 32
+MAX_TOKENS, LONG = 32, 400
 
 
 def compare(name: str, got: list[dict], want: list[dict]) -> None:
@@ -37,17 +36,17 @@ def parity(prompts: Path, want: list[dict]) -> None:
                 assert "epoch 2:" in again.text(), again.text()
 
 
-def lost_worker(prompts: Path, sig: signal.Signals, reason: str, limit: float) -> None:
-    c = Coordinator(BIN, SHARDS, 2, "--prompts", prompts, "--max-tokens", 1500)
+def lost_worker(prompts: Path, want: list[dict], sig: signal.Signals, reason: str, limit: float) -> None:
+    c = Coordinator(BIN, SHARDS, 2, "--prompts", prompts, "--max-tokens", LONG)
     with workers(BIN, SHARDS, c.address, 2) as ps:
-        assert c.p.stdout.readline()  # the first answer is out, the next one is being generated
+        first = c.p.stdout.readline()  # the first answer is out, the next one is being generated
         ps[1].send_signal(sig)
         t0 = time.time()
-        c.p.communicate(timeout=60)
+        c.wait_for(f"lost node node1: {reason}")
         took = time.time() - t0
-        assert c.p.returncode == 1 and re.search(f"stopped: lost node node1: {reason}", c.text()), c.text()
         assert took < limit, f"took {took:.1f} s"
         print(f"{sig.name}: noticed in {took:.2f} s", flush=True)
+        compare(f"{sig.name}, one worker left", [json.loads(first), *c.finish()], want)
 
 
 def main() -> None:
@@ -62,8 +61,9 @@ def main() -> None:
         compare("single, other batch shape", single(BIN, MODEL, prompts, MAX_TOKENS, "--seqs", "3", "--piece", "50"), want)
         parity(prompts, want)
         if given is None:
-            lost_worker(prompts, signal.SIGKILL, "connection closed", 2)
-            lost_worker(prompts, signal.SIGSTOP, "no heartbeat", 5)
+            want = single(BIN, MODEL, prompts, LONG)
+            lost_worker(prompts, want, signal.SIGKILL, "connection closed", 2)
+            lost_worker(prompts, want, signal.SIGSTOP, "no heartbeat", 5)
     print("end to end: ok")
 
 
