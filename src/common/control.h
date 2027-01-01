@@ -1,0 +1,65 @@
+// JSON bodies of the control messages, and the shard manifest.
+// Every parse function throws std::runtime_error on bad input.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace prism {
+
+// Written by tools/split_gguf.py next to the chunk files.
+struct Manifest {
+    struct Chunk {
+        std::string path;
+        uint64_t    bytes;
+        std::string sha256;
+    };
+    std::vector<Chunk> chunks;
+
+    std::vector<std::string> hashes() const;
+};
+Manifest load_manifest(const std::string & shard_dir);
+
+struct Hello {
+    std::string              node;
+    std::string              address;  // HOST:PORT where other nodes reach this one
+    std::string              build;    // must be the same text on every node
+    uint64_t                 ram_bytes = 0;
+    uint64_t                 epoch     = 0;  // newest plan this process has seen
+    std::vector<std::string> chunks;         // SHA-256 of each chunk file, from the manifest
+};
+
+struct Assignment {
+    std::string node;
+    std::string address;
+};
+
+struct Plan {
+    uint32_t                n_seq         = 8;
+    uint32_t                n_ctx_per_seq = 2048;
+    uint32_t                n_batch       = 128;
+    uint32_t                top_k         = 64;
+    std::vector<Assignment> chunks;  // chunks[i] says who runs chunk i
+};
+
+// State after the acknowledged message was handled.
+struct Ack {
+    struct Chunk {
+        uint16_t             chunk;
+        std::vector<int32_t> last_pos;  // indexed by sequence, -1 if empty
+    };
+    std::vector<Chunk> chunks;
+};
+
+std::string to_json(const Hello & v);
+std::string to_json(const Plan & v);
+std::string to_json(const Ack & v);
+std::string seq_end_json(int32_t seq);
+
+Hello   parse_hello(const std::string & text);
+Plan    parse_plan(const std::string & text);
+Ack     parse_ack(const std::string & text);
+int32_t parse_seq_end(const std::string & text);
+
+}  // namespace prism

@@ -17,6 +17,11 @@ namespace prism {
 // FULL is an unsplit model: the reference in the parity tests.
 enum class StageRole { FIRST, MIDDLE, LAST, FULL };
 
+// Part of StageConfig::exact. It sets an environment variable, which is unsafe
+// while other threads run, so threaded programs call it first thing in main().
+// Calling it again does nothing.
+void disable_tiled_kernels();
+
 struct StageConfig {
     uint32_t n_seq         = 8;     // concurrent requests
     uint32_t n_ctx_per_seq = 2048;

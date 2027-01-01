@@ -1,6 +1,8 @@
 #include "common/protocol.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -49,7 +51,9 @@ bool shape_ok(const Header & h) {
         case MsgType::ACT:
         case MsgType::LOGITS: {
             if (h.dtype > static_cast<uint16_t>(DType::F16)) return false;
-            const uint64_t width = h.dtype == static_cast<uint16_t>(DType::F16) ? 2 : 4;
+            const bool     top   = h.flags & kFlagTopK;
+            if (top && (h.type != static_cast<uint8_t>(MsgType::LOGITS) || h.dtype != static_cast<uint16_t>(DType::F32))) return false;
+            const uint64_t width = top ? sizeof(TokenLogit) : h.dtype == static_cast<uint16_t>(DType::F16) ? 2 : 4;
             // n_tokens is bounded by meta_len (checked first), so this cannot overflow.
             return uint64_t(h.n_tokens) * sizeof(TokenRef) == h.meta_len
                 && uint64_t(h.n_tokens) * h.n_embd * width == h.data_len;
@@ -72,8 +76,31 @@ uint32_t crc32(const void * data, size_t len, uint32_t crc) {
 std::vector<TokenRef> Message::refs() const { return from_bytes<TokenRef>(meta); }
 std::vector<int32_t>  Message::tokens() const { return from_bytes<int32_t>(data); }
 std::vector<float>    Message::floats() const {
-    if (hdr.dtype != static_cast<uint16_t>(DType::F32)) throw std::runtime_error("only f32 rows are supported");
+    if (hdr.dtype != static_cast<uint16_t>(DType::F32) || (hdr.flags & kFlagTopK)) throw std::runtime_error("only f32 rows are supported");
     return from_bytes<float>(data);
+}
+TopRows Message::top() const {
+    if (type() != MsgType::LOGITS || !(hdr.flags & kFlagTopK)) throw std::runtime_error("message does not hold top-k logits");
+    return TopRows{refs(), hdr.n_embd, from_bytes<TokenLogit>(data)};
+}
+
+TopRows top_rows(const std::vector<TokenRef> & refs, uint32_t width, const std::vector<float> & rows, uint32_t k) {
+    if (refs.size() * width != rows.size()) throw std::invalid_argument("top_rows: wrong number of values");
+    TopRows out;
+    out.refs = refs;
+    out.k    = std::min(k, width);
+    std::vector<TokenLogit> row(width);
+    for (size_t i = 0; i < refs.size(); ++i) {
+        for (uint32_t t = 0; t < width; ++t) {
+            row[t] = {static_cast<int32_t>(t), rows[i * width + t]};
+            if (std::isnan(row[t].logit)) throw std::runtime_error("a logit is NaN");
+        }
+        std::partial_sort(row.begin(), row.begin() + out.k, row.end(), [](const TokenLogit & a, const TokenLogit & b) {
+            return a.logit != b.logit ? a.logit > b.logit : a.token < b.token;
+        });
+        out.entries.insert(out.entries.end(), row.begin(), row.begin() + out.k);
+    }
+    return out;
 }
 
 Message make_control(MsgType type, uint64_t epoch, const std::string & body) {
@@ -110,6 +137,21 @@ Message make_rows(MsgType type, uint16_t dst_chunk, uint64_t epoch, uint64_t bat
     m.hdr.n_embd    = width;
     m.meta          = to_bytes(refs);
     m.data          = to_bytes(rows);
+    return m;
+}
+
+Message make_top(uint16_t dst_chunk, uint64_t epoch, uint64_t batch_id, const TopRows & top) {
+    if (top.refs.size() * top.k != top.entries.size()) throw std::invalid_argument("make_top: wrong number of entries");
+    Message m;
+    m.hdr.type      = static_cast<uint8_t>(MsgType::LOGITS);
+    m.hdr.dst_chunk = dst_chunk;
+    m.hdr.epoch     = epoch;
+    m.hdr.batch_id  = batch_id;
+    m.hdr.n_tokens  = static_cast<uint32_t>(top.refs.size());
+    m.hdr.n_embd    = top.k;
+    m.hdr.flags     = kFlagTopK;
+    m.meta          = to_bytes(top.refs);
+    m.data          = to_bytes(top.entries);
     return m;
 }
 

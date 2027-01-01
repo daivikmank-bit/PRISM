@@ -2,6 +2,7 @@
 #include "common/protocol.h"
 #include "worker/activation_log.h"
 
+#include <cmath>
 #include <random>
 #include <stdexcept>
 
@@ -96,6 +97,24 @@ static void bad_stream_stays_bad() {
     CHECK(d.next(m) == Status::BAD);
 }
 
+static void top_k() {
+    const std::vector<TokenRef> refs = {{0, 4}, {2, 9}};
+    // Equal logits must come out in token order, as a plain search for the maximum would find them.
+    const TopRows top = top_rows(refs, 5, {1, 7, 3, 7, 2, -1, -2, -3, -1, -5}, 3);
+    CHECK(top.entries == (std::vector<TokenLogit>{{1, 7}, {3, 7}, {2, 3}, {0, -1}, {3, -1}, {1, -2}}));
+    CHECK(top_rows(refs, 2, {1, 2, 3, 4}, 64).k == 2);
+    CHECK(throws([&] { top_rows({{0, 0}}, 2, {1, std::nanf("")}, 1); }));
+
+    const auto   bytes = encode(make_top(kCoordinator, 3, 8, top));
+    FrameDecoder d;
+    Message      m;
+    d.feed(bytes.data(), bytes.size());
+    CHECK(d.next(m) == FrameDecoder::Status::READY);
+    CHECK(m.top().refs == refs && m.top().k == 3 && m.top().entries == top.entries);
+    CHECK(throws([&] { m.floats(); }));  // pairs must never be read as plain logits
+    CHECK(throws([&] { make_rows(MsgType::LOGITS, 0, 1, 1, refs, 1, {1, 2}).top(); }));
+}
+
 static void epochs() {
     EpochGate g(5);
     CHECK(g.check(4) == EpochGate::Verdict::STALE);
@@ -130,6 +149,7 @@ int main() {
     random_garbage_never_crashes();
     hostile_header_is_refused_before_buffering();
     bad_stream_stays_bad();
+    top_k();
     epochs();
     activation_log();
     std::puts("protocol: ok");

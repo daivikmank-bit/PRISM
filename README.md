@@ -4,8 +4,10 @@ Serves one large language model across several ordinary laptops, and keeps
 answers going when a laptop is switched off mid-sentence. The design is in
 [imp_plan.md](imp_plan.md).
 
-**Status:** the building blocks work and are tested in one process or on one
-machine. There is no worker or coordinator program yet (plan week 4).
+**Status:** a model can be split over several worker processes connected by TCP,
+and gives the same tokens and logits as the unsplit model (plan week 4). So far
+this has only run on one machine, with one request at a time. If a worker dies,
+the coordinator stops with an error; recovery is plan weeks 8 and 9.
 
 ## Build and test
 
@@ -41,3 +43,29 @@ python tools/split_gguf.py qwen2.5-14b-instruct-q4_k_m.gguf shards/ --chunks 8
 
 The model must be a single Qwen2 or Qwen2.5 GGUF file. Merge a multi-part
 download first with `llama-gguf-split --merge`.
+
+## Run a cluster
+
+Copy the whole shard folder to every machine. Start the coordinator, then one
+worker per laptop. Use each machine's own LAN address, and only on a network you
+trust: there is no encryption or password.
+
+```sh
+# on the coordinator, which needs the folder too (for the vocabulary)
+build/prism_coord --listen 192.168.1.10:7000 --shards shards/ --nodes 2 \
+    --prompts bench/prompts.jsonl > cluster.jsonl
+
+# on each worker
+build/prism_worker --id laptop1 --coord 192.168.1.10:7000 --listen 192.168.1.11:7001 --shards shards/
+```
+
+Workers keep running and join the next coordinator by themselves. A worker is
+refused if its shard files or its build (llama.cpp commit, flags, compiler
+version, OS) differ from the others, because results would then not be exact.
+
+To check the answers against the unsplit model on one machine:
+
+```sh
+build/prism_single --model qwen2.5-14b-instruct-q4_k_m.gguf --prompts bench/prompts.jsonl > single.jsonl
+cmp cluster.jsonl single.jsonl && echo identical
+```

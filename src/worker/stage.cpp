@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -18,10 +19,15 @@ void Stage::Deleter::operator()(llama_model * p) const { llama_model_free(p); }
 void Stage::Deleter::operator()(llama_context * p) const { llama_free(p); }
 void Stage::Deleter::operator()(llama_batch_ext * p) const { llama_batch_ext_free(p); }
 
+// Tiled K-quant kernels (x86, 8 rows or more). The environment is the only
+// switch, and llama.cpp reads it once, at the first matrix multiplication.
+void disable_tiled_kernels() {
+    const char * now = std::getenv("GGML_CPU_TILED_MM");
+    if (now == nullptr || std::strcmp(now, "0") != 0) setenv("GGML_CPU_TILED_MM", "0", 1);
+}
+
 Stage::Stage(const std::string & shard, StageRole role, const StageConfig & cfg) : role_(role), cfg_(cfg) {
-    // Tiled K-quant kernels (x86, 8 rows or more). The environment is the only
-    // switch, and llama.cpp reads it once, at the first matrix multiplication.
-    if (cfg.exact) setenv("GGML_CPU_TILED_MM", "0", 1);
+    if (cfg.exact) disable_tiled_kernels();
 
     static std::once_flag once;
     std::call_once(once, llama_backend_init);

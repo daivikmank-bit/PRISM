@@ -14,12 +14,12 @@ option(PRISM_SANITIZE "Build PRISM code with AddressSanitizer and UBSan" OFF)
 find_package(Threads REQUIRED)
 
 # ---- pinned llama.cpp (CPU only, identical flags on every node) ----
+set(LLAMA_DIR ${CMAKE_SOURCE_DIR}/third_party/llama.cpp)
+if(NOT EXISTS ${LLAMA_DIR}/CMakeLists.txt)
+  message(FATAL_ERROR "llama.cpp is missing: run git submodule update --init")
+endif()
 if(PRISM_ENGINE)
-  set(LLAMA_DIR ${CMAKE_SOURCE_DIR}/third_party/llama.cpp)
   set(STAGE_PATCH ${CMAKE_SOURCE_DIR}/third_party/patches/0001-stage-shard.patch)
-  if(NOT EXISTS ${LLAMA_DIR}/CMakeLists.txt)
-    message(FATAL_ERROR "llama.cpp is missing: run git submodule update --init")
-  endif()
   # Apply the patch once: if it can be reversed, it is already in place.
   execute_process(COMMAND git apply --reverse --check ${STAGE_PATCH}
     WORKING_DIRECTORY ${LLAMA_DIR} RESULT_VARIABLE not_applied OUTPUT_QUIET ERROR_QUIET)
@@ -55,14 +55,33 @@ if(PRISM_SANITIZE)
 endif()
 
 add_library(prism_net STATIC
-  src/common/protocol.cpp src/common/socket.cpp
-  src/coord/membership.cpp src/worker/activation_log.cpp)
+  src/common/control.cpp src/common/log.cpp src/common/protocol.cpp src/common/socket.cpp
+  src/coord/cluster.cpp src/coord/membership.cpp src/coord/planner.cpp
+  src/worker/activation_log.cpp)
 target_include_directories(prism_net PUBLIC src)
+target_include_directories(prism_net SYSTEM PUBLIC ${LLAMA_DIR}/vendor)  # nlohmann/json
 target_link_libraries(prism_net PUBLIC Threads::Threads)
 
 if(PRISM_ENGINE)
-  add_library(prism_engine STATIC src/worker/stage.cpp)
+  add_library(prism_engine STATIC
+    src/worker/stage.cpp src/worker/worker.cpp src/coord/generate.cpp src/coord/tokenizer.cpp)
   target_link_libraries(prism_engine PUBLIC prism_net llama)
+
+  # Two nodes may only work together if this text is the same on both.
+  execute_process(COMMAND git rev-parse --short=12 HEAD WORKING_DIRECTORY ${LLAMA_DIR}
+    OUTPUT_VARIABLE llama_commit OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  file(MD5 ${STAGE_PATCH} patch_hash)
+  string(SUBSTRING ${patch_hash} 0 8 patch_hash)
+  set(build_id "llama.cpp ${llama_commit} patch ${patch_hash} ${CMAKE_BUILD_TYPE}")
+  string(APPEND build_id " ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR} ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+
+  add_executable(prism_worker src/worker/worker_main.cpp)
+  target_compile_definitions(prism_worker PRIVATE PRISM_BUILD_ID="${build_id}")
+  add_executable(prism_coord src/coord/coord_main.cpp)
+  add_executable(prism_single tools/single.cpp)
+  foreach(program prism_worker prism_coord prism_single)
+    target_link_libraries(${program} PRIVATE prism_engine)
+  endforeach()
 endif()
 
 enable_testing()

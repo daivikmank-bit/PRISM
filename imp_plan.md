@@ -248,9 +248,9 @@ struct prism_hdr {        // 48 bytes
     uint64_t epoch;       // plan number; must equal the current one
     uint64_t batch_id;    // increases per step; makes duplicates detectable
     uint32_t n_tokens;
-    uint32_t n_embd;      // values per row
+    uint32_t n_embd;      // values per row; for top-k LOGITS, entries per row
     uint16_t dtype;       // 0 = f32, 1 = f16
-    uint16_t flags;       // 1 = replay, 2 = last piece of a replay
+    uint16_t flags;       // 1 = replay, 2 = last piece of a replay, 4 = top-k LOGITS
     uint32_t meta_len;    // bytes of per-token {seq_id, pos} entries
     uint32_t data_len;    // bytes of tensor data, or JSON for control messages
     uint32_t crc32;       // over header (this field zero) + meta + data
@@ -261,8 +261,8 @@ A node runs several chunks, not always neighbouring ones after a recovery, so ea
 
 | Type | Direction | Purpose |
 |---|---|---|
-| `HELLO` | node → coordinator | Node ID, RAM, CPU flags, commit, chunk hashes. **Refuse mismatched builds.** The only type exempt from the epoch check |
-| `HEARTBEAT` | node → coordinator | Liveness, free memory, queue depth |
+| `HELLO` | node → coordinator | Node ID, RAM, CPU flags, commit, chunk hashes. **Refuse mismatched builds.** Not checked against the epoch; it reports the newest epoch the node has seen, and the coordinator starts above all of them, because workers outlive it |
+| `HEARTBEAT` | node → coordinator | Liveness, on its own connection. Not checked against the epoch: a node declared dead is refused by name. Free memory and queue depth are still to be added |
 | `PLAN` | coordinator → node | New epoch and chunk assignment |
 | `TOKENS` | coordinator → first stage | Token IDs for one batch |
 | `ACT` | stage → stage | Activations for one batch |
@@ -270,11 +270,11 @@ A node runs several chunks, not always neighbouring ones after a recovery, so ea
 | `TRIM` | coordinator → node | Cut a sequence back to a position |
 | `REPLAY` | coordinator → node | Send the log for a sequence to a new stage |
 | `SEQ_END` | coordinator → node | Free the KV cache and logs |
-| `ACK` | node → coordinator | Step done, with the last position of each sequence in each chunk |
+| `ACK` | node → coordinator | Step done, with the last position of each sequence in each chunk. Repeats the `batch_id` of the message it answers |
 | `RESUME` | coordinator → node | Recovery verified; continue |
 | `ERROR` | node → coordinator | Something failed, with the reason |
 
-**Build every node the same way,** for example `-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON`. The repository's `CMakeLists.txt` already sets these. With `GGML_NATIVE=ON`, mixed laptops produce slightly different numbers and you will chase bugs that are not there. A Mac with Apple silicon is fine for development, but cannot join an x86 cluster. All nodes should run Linux; test WSL2 networking early if anyone must stay on Windows.
+**Build every node the same way,** for example `-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON`. The repository's `CMakeLists.txt` already sets these. With `GGML_NATIVE=ON`, mixed laptops produce slightly different numbers and you will chase bugs that are not there. A Mac with Apple silicon is fine for development, but cannot join an x86 cluster. `HELLO` also compares the compiler version and the OS, so install the same Linux release everywhere, or build once and copy the program. All nodes should run Linux; test WSL2 networking early if anyone must stay on Windows.
 
 ---
 
@@ -285,14 +285,16 @@ PRISM/                         # * = not written yet
   third_party/llama.cpp        # pinned submodule
   third_party/patches/         # 0001-stage-shard.patch, applied by CMake
   tools/split_gguf.py          # shard splitter
+  tools/single.cpp             # unsplit model in one process: parity reference and baseline
   src/
-    common/   protocol.{h,cpp}  socket.{h,cpp}  log.{h,cpp}*
-    worker/   stage.{h,cpp}     activation_log.{h,cpp}  worker_main.cpp*
-    coord/    membership.{h,cpp}  planner.{h,cpp}*  scheduler.{h,cpp}*
-              recovery.{h,cpp}*   http_api.{h,cpp}*  coord_main.cpp*
+    common/   protocol.{h,cpp}  control.{h,cpp}  socket.{h,cpp}  log.{h,cpp}  queue.h  args.h
+    worker/   stage.{h,cpp}     activation_log.{h,cpp}  worker.{h,cpp}  worker_main.cpp
+    coord/    membership.{h,cpp}  planner.{h,cpp}  cluster.{h,cpp}  generate.{h,cpp}
+              tokenizer.{h,cpp}   coord_main.cpp
+              scheduler.{h,cpp}*  recovery.{h,cpp}*  http_api.{h,cpp}*
   dashboard/*                  # plain HTML/JS polling /metrics
-  tests/      test_protocol  test_network  test_parity
-  bench/*     run.py  prompts.jsonl  results/
+  tests/      test_protocol  test_network  test_cluster  test_parity  test_end_to_end.py
+  bench/      prompts.jsonl  run.py*  results/*
 ```
 
 Core interface:
@@ -314,7 +316,7 @@ public:
 
 Each week ends with a gate. If a gate fails, fix it before moving on.
 
-**Progress, 29 Dec 2026:** code for the week 1 and 2 gates is written and passing on one machine, and so is the week 3 gate, on a tiny model rather than the 1.5B one. The week 8 rebuild gate also passes in one process. Still open: the 1.5B model, real laptops, and everything over the network. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
+**Progress, 1 Jan 2027:** the code for weeks 1 to 4 is written, and every gate passes on one machine. Week 4: two worker processes on loopback TCP gave the same tokens and logits as the unsplit Qwen2.5-1.5B (Q4_K_M, 8 chunks) on the 20 prompts in `bench/prompts.jsonl`. The week 3 split gate and the week 8 rebuild gate pass on the same model in one process. Still open: **real laptops**. Nothing has crossed a real network yet, so repeat the week 4 gate on two laptops before starting week 5. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
 
 | Week | Build | Gate |
 |---|---|---|
@@ -354,13 +356,15 @@ Everyone does weeks 1–3 together. For your resume, aim for **Engine** or **Sch
 | Network parity | Full vs 4 nodes, same build flags | Identical tokens on the fixed prompt set |
 | Isolation | 8 different prompts at once vs each alone | No text from one user in another's output |
 | Protocol | Random split points in the byte stream; corrupted CRC; old epoch | Handled or rejected, never crashes |
-| Recovery parity | Kill at a random step vs uninterrupted run | Identical tokens |
+| Recovery parity | Kill at a random step vs uninterrupted run | Identical tokens **and identical logits** for them |
 | Stale node | `SIGSTOP`, wait for recovery, then `SIGCONT` | Its messages are rejected |
 | Leak | 500 short requests | Memory returns to the baseline |
 
-Two warnings:
+Three warnings:
 
-- **Include a negative control.** Run recovery with replay disabled and confirm the parity test *fails*. Otherwise you do not know that the test can detect a bug.
+- **Compare logits, not only tokens.** With Qwen2.5-1.5B and a recovery that replays only the last activation, all 96 tokens after the crash were still right, but no logits were (off by up to 4.05) **[Tested]**. A token comparison would have passed that bug. `prism_coord` and `prism_single` write the logit of every token for this reason.
+
+- **Include a negative control.** Run recovery with replay disabled and confirm the logit comparison *fails*. Otherwise you do not know that the test can detect a bug.
 - **Batch shape must not change any bits.** It does when llama.cpp may choose its faster kernels (section 1, row 8), so keep `exact` on. Test prompts must include some longer than 64 tokens, or the attention kernel is never exercised. The parity test compares each request alone with the same request in a shared batch. If that fails on a new CPU or build, fix it before trusting any recovery result.
 
 ---

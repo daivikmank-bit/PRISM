@@ -1,4 +1,4 @@
-// test_parity FULL.gguf SHARD_DIR N_CHUNKS
+// test_parity FULL.gguf SHARD_DIR N_CHUNKS [THREADS]
 // Gates for weeks 3 and 8, in one process: a split model matches the full one,
 // and a destroyed stage can be rebuilt from the activation log.
 #include "check.h"
@@ -17,12 +17,14 @@ using namespace prism;
 
 static const int kSeqs = 3, kSteps = 64, kKillAt = 32;
 
+static int g_threads = 2;
+
 static StageConfig config() {
     StageConfig c;
     c.n_seq = kSeqs;
     c.n_ctx_per_seq = 256;
     c.n_batch = 256;
-    c.n_threads = 2;
+    c.n_threads = g_threads;
     return c;
 }
 
@@ -216,10 +218,12 @@ static void batch_shape_does_not_matter(const std::string & full, const Referenc
 }
 
 int main(int argc, char ** argv) {
-    CHECK(argc == 4);
+    CHECK(argc == 4 || argc == 5);
     const std::string full = argv[1], dir = argv[2];
     const int         n = std::atoi(argv[3]);
     CHECK(n >= 3);
+    if (argc > 4) g_threads = std::atoi(argv[4]);
+    CHECK(g_threads >= 1);
     llama_log_set([](ggml_log_level level, const char * text, void *) {
         if (level == GGML_LOG_LEVEL_ERROR) std::fputs(text, stderr);
     }, nullptr);
@@ -244,7 +248,9 @@ int main(int argc, char ** argv) {
     for (const auto & sc : {Scenario{"CONTROL last activation only", 1, 1, Replay::LAST_ONLY, 128},
                             Scenario{"CONTROL no replay", 1, 1, Replay::NONE, 128}}) {
         const Score s = run(reference, dir, n, sc);
-        CHECK(s.identical == 0 && s.same_token < s.rows);
+        // Logits, not tokens: the 1.5B model still picks every right token after
+        // these broken recoveries, with logits that are off by as much as 4.
+        CHECK(s.identical == 0);
     }
     std::printf("parity: ok (%.1f s)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }

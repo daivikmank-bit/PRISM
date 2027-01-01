@@ -24,6 +24,7 @@ enum class DType : uint16_t { F32 = 0, F16 = 1 };
 enum Flags : uint16_t {
     kFlagReplay = 1 << 0,  // rebuilds a KV cache; do not forward past the rebuilt chunks
     kFlagLast   = 1 << 1,  // final piece of a replay
+    kFlagTopK   = 1 << 2,  // LOGITS holds n_embd TokenLogit entries per row instead of a full row of floats
 };
 
 struct Header {
@@ -34,7 +35,7 @@ struct Header {
     uint64_t epoch     = 0;
     uint64_t batch_id  = 0;
     uint32_t n_tokens  = 0;
-    uint32_t n_embd    = 0;  // values per row: hidden size, or vocab size for LOGITS
+    uint32_t n_embd    = 0;  // values per row: hidden size, or for LOGITS the vocab size or top-k
     uint16_t dtype     = 0;
     uint16_t flags     = 0;
     uint32_t meta_len  = 0;
@@ -54,6 +55,23 @@ struct TokenRef {
 inline bool operator==(const TokenRef & a, const TokenRef & b) { return a.seq == b.seq && a.pos == b.pos; }
 static_assert(sizeof(TokenRef) == 8, "TokenRef is sent as raw bytes");
 
+struct TokenLogit {
+    int32_t token;
+    float   logit;
+};
+inline bool operator==(const TokenLogit & a, const TokenLogit & b) { return a.token == b.token && a.logit == b.logit; }
+static_assert(sizeof(TokenLogit) == 8, "TokenLogit is sent as raw bytes");
+
+// The k best tokens for each row, best first. Equal logits are ordered by token
+// ID, so greedy picks the same token as a search through the full row.
+struct TopRows {
+    std::vector<TokenRef>   refs;
+    uint32_t                k = 0;
+    std::vector<TokenLogit> entries;  // refs.size() * k
+};
+// Throws if a logit is NaN, which means the computation has already gone wrong.
+TopRows top_rows(const std::vector<TokenRef> & refs, uint32_t width, const std::vector<float> & rows, uint32_t k);
+
 struct Message {
     Header               hdr;
     std::vector<uint8_t> meta;
@@ -63,6 +81,7 @@ struct Message {
     std::vector<TokenRef> refs() const;
     std::vector<float>    floats() const;
     std::vector<int32_t>  tokens() const;
+    TopRows               top() const;
     std::string           text() const { return std::string(data.begin(), data.end()); }
 };
 
@@ -72,6 +91,8 @@ Message make_tokens(uint16_t dst_chunk, uint64_t epoch, uint64_t batch_id,
 // ACT or LOGITS: one row of `width` floats per ref.
 Message make_rows(MsgType type, uint16_t dst_chunk, uint64_t epoch, uint64_t batch_id,
                   const std::vector<TokenRef> & refs, uint32_t width, const std::vector<float> & rows);
+
+Message make_top(uint16_t dst_chunk, uint64_t epoch, uint64_t batch_id, const TopRows & top);
 
 uint32_t             crc32(const void * data, size_t len, uint32_t crc = 0);
 std::vector<uint8_t> encode(const Message & msg);  // fills in the lengths and the checksum
