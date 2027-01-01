@@ -6,9 +6,11 @@ answers going when a laptop is switched off mid-sentence. The design is in
 
 **Status:** a model can be split over several worker processes connected by TCP,
 and serves several users at once over HTTP. Each answer has the same tokens and
-logits as that prompt alone on the unsplit model (plan week 6). So far this has
-only run on one machine. If a worker dies, every user gets an error and the
-coordinator stops; recovery is plan weeks 8 and 9.
+logits as that prompt alone on the unsplit model. Chunks can lose their state
+and be rebuilt on another worker in the middle of answers, which stay exact (plan
+week 8), but only on request. If a worker really dies, every user still gets an
+error and the coordinator stops; recovering by itself is plan week 9. So far
+everything has only run on one machine.
 
 ## Build and test
 
@@ -75,6 +77,14 @@ At most `--seqs` requests (8) run at once and `--queue` more (16) wait; after
 that, clients get status 429. A request is limited to `--ctx` tokens (2048),
 prompt included. Options that are not supported, such as `stop` and `tools`, are
 refused with status 400 rather than ignored.
+
+To try recovery by hand, start the coordinator with `--debug on`, which lets
+anyone who can reach the API move chunks. This takes chunks 2 and 3 away from
+their worker, rebuilds them on `laptop1`, and reports how long each part took:
+
+```sh
+curl http://127.0.0.1:8080/debug/move -d '{"chunks": {"2": "laptop1", "3": "laptop1"}}'
+```
 
 To check the answers against the unsplit model on one machine, let the
 coordinator read a prompt file instead of serving HTTP:

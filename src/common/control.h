@@ -34,6 +34,7 @@ struct Hello {
 struct Assignment {
     std::string node;
     std::string address;
+    bool        rebuild = true;  // start with an empty KV cache and log; a replay will fill them
 };
 
 struct Plan {
@@ -49,18 +50,32 @@ struct Ack {
     struct Chunk {
         uint16_t             chunk;
         std::vector<int32_t> last_pos;  // indexed by sequence, -1 if empty
+        std::vector<int32_t> log_pos;   // the same for its activation log; empty if it keeps none
     };
     std::vector<Chunk> chunks;
+};
+
+// Asks the node that runs `chunk` to send part of that chunk's log to the next one.
+struct ReplayRequest {
+    struct Rows {
+        int32_t seq, first, count;
+    };
+    uint16_t          chunk = 0;
+    std::vector<Rows> rows;
 };
 
 std::string to_json(const Hello & v);
 std::string to_json(const Plan & v);
 std::string to_json(const Ack & v);
+std::string to_json(const ReplayRequest & v);
 std::string seq_end_json(int32_t seq);
+std::string trim_json(const std::vector<int32_t> & last_pos);  // one entry per sequence
 
 Hello   parse_hello(const std::string & text);
 Plan    parse_plan(const std::string & text);
 Ack     parse_ack(const std::string & text);
 int32_t parse_seq_end(const std::string & text);
+ReplayRequest        parse_replay(const std::string & text);
+std::vector<int32_t> parse_trim(const std::string & text);
 
 }  // namespace prism

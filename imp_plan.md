@@ -199,6 +199,10 @@ PLAN goes out in step 3, not at the end: nodes must know the new epoch to reject
 
 **Step 5, two chunks in a row:** replay the first one fully before the second, since the first regenerates the second's input **[Repo]**. A rebuilt stage refills its own outgoing log, but does not send replay output to a surviving stage, which already has it.
 
+**Which chunks to rebuild [Repo]:** the ones that lost their state or change owner. If such a chunk was fed by another chunk *on the same node*, that one has no log, so it must be rebuilt as well, and so on backwards. This never happens when a whole node dies, only when a chunk is moved by hand or for rebalancing.
+
+**Resuming [Repo]:** the coordinator rolls back to the state before the interrupted step and sends the same batch again. The scheduler only sees a slow step.
+
 **Rule: commit after sampling.** A token counts as generated only when the coordinator has sampled and logged it. Everything after the last committed token is thrown away. The user sees a pause, never a repeated or changed token.
 
 ### Detection
@@ -250,7 +254,7 @@ struct prism_hdr {        // 48 bytes
     uint32_t n_tokens;
     uint32_t n_embd;      // values per row; for top-k LOGITS, entries per row
     uint16_t dtype;       // 0 = f32, 1 = f16
-    uint16_t flags;       // 1 = replay, 2 = last piece of a replay, 4 = top-k LOGITS
+    uint16_t flags;       // 1 = replay, 2 = ERROR about another node, 4 = top-k LOGITS
     uint32_t meta_len;    // bytes of per-token {seq_id, pos} entries
     uint32_t data_len;    // bytes of tensor data, or JSON for control messages
     uint32_t crc32;       // over header (this field zero) + meta + data
@@ -267,12 +271,12 @@ A node runs several chunks, not always neighbouring ones after a recovery, so ea
 | `TOKENS` | coordinator → first stage | Token IDs for one batch |
 | `ACT` | stage → stage | Activations for one batch |
 | `LOGITS` | last stage → coordinator | Top-k logits for sampling; also commits the position |
-| `TRIM` | coordinator → node | Cut a sequence back to a position |
-| `REPLAY` | coordinator → node | Send the log for a sequence to a new stage |
+| `TRIM` | coordinator → node | Cut every sequence, in KV caches and logs, back to its committed position. Sent again after the replay, when it removes nothing and its `ACK`s verify the result |
+| `REPLAY` | coordinator → node | Send part of a log (one batch of rows) to the next chunk, which answers with an `ACK` once it has processed it |
 | `SEQ_END` | coordinator → node | Free the KV cache and logs |
 | `ACK` | node → coordinator | Step done, with the last position of each sequence in each chunk. Repeats the `batch_id` of the message it answers |
-| `RESUME` | coordinator → node | Recovery verified; continue |
-| `ERROR` | node → coordinator | Something failed, with the reason |
+| `RESUME` | coordinator → node | Recovery verified; drop the logs that are no longer needed |
+| `ERROR` | node → coordinator | Something failed, with the reason. Flag 2 means "I could not reach another node": the coordinator then waits to see which node died, instead of blaming the messenger |
 
 **Build every node the same way,** for example `-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON`. The repository's `CMakeLists.txt` already sets these. With `GGML_NATIVE=ON`, mixed laptops produce slightly different numbers and you will chase bugs that are not there. A Mac with Apple silicon is fine for development, but cannot join an x86 cluster. `HELLO` also compares the compiler version and the OS, so install the same Linux release everywhere, or build once and copy the program. All nodes should run Linux; test WSL2 networking early if anyone must stay on Windows.
 
@@ -291,10 +295,10 @@ PRISM/                         # * = not written yet
     worker/   stage.{h,cpp}     activation_log.{h,cpp}  worker.{h,cpp}  worker_main.cpp
     coord/    membership.{h,cpp}  planner.{h,cpp}  cluster.{h,cpp}  generate.{h,cpp}
               tokenizer.{h,cpp}   sampler.{h,cpp}  scheduler.{h,cpp}  http_api.{h,cpp}
-              coord_main.cpp      recovery.{h,cpp}*
+              recovery.{h,cpp}    coord_main.cpp
   dashboard/*                  # plain HTML/JS polling /metrics
   tests/      test_protocol  test_network  test_cluster  test_scheduler  test_parity
-              test_end_to_end.py  test_http.py
+              test_end_to_end.py  test_http.py  test_recovery.py
   bench/      prompts.jsonl  run.py*  results/*
 ```
 
@@ -317,7 +321,7 @@ public:
 
 Each week ends with a gate. If a gate fails, fix it before moving on.
 
-**Progress, 1 Jan 2027:** the code for weeks 1 to 4 and week 6 is written, and those gates pass on one machine. Week 4: two worker processes on loopback TCP gave the same tokens and logits as the unsplit Qwen2.5-1.5B (Q4_K_M, 8 chunks) on the 20 prompts in `bench/prompts.jsonl`. Week 6: 4 and 8 simultaneous HTTP users each got exactly the tokens and logits of their prompt alone. Batching did not raise the total speed there (25.0 tokens/s with 1 user, 24.0 with 8), so more throughput has to come from week 7, and that can only be measured on separate laptops. The week 3 split gate and the week 8 rebuild gate pass on the same model in one process. Still open: week 5 (14B, 4 nodes) and **real laptops**. Nothing has crossed a real network yet, so repeat the week 4 gate on two laptops before week 5. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
+**Progress, 1 Jan 2027:** the code for weeks 1 to 4, 6 and 8 is written, and those gates pass on one machine. Week 4: two worker processes on loopback TCP gave the same tokens and logits as the unsplit Qwen2.5-1.5B (Q4_K_M, 8 chunks) on the 20 prompts in `bench/prompts.jsonl`. Week 6: 4 and 8 simultaneous HTTP users each got exactly the tokens and logits of their prompt alone. Batching did not raise the total speed there (25.0 tokens/s with 1 user, 24.0 with 8), so more throughput has to come from week 7, and that can only be measured on separate laptops. The week 3 split gate passes on the same model in one process. Week 8: with 4 workers and 8 users, 61 rebuilds requested in the middle of answers (58 with unfinished work to roll back) left every token and logit unchanged. The activation log took 15.5 to 17.9 MB where the formula says 15.8. **Recovery speed is now the main worry**, see section 12. Still open: week 5 (14B, 4 nodes) and **real laptops**. Nothing has crossed a real network yet, so repeat the week 4 gate on two laptops before week 5. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
 
 | Week | Build | Gate |
 |---|---|---|
@@ -395,7 +399,8 @@ Report the median and p95 of at least 10 runs. Record laptop models, RAM, build 
 |---|---|---|
 | C++ learning curve eats the schedule | High | Shared weeks 1–3; small interfaces; run AddressSanitizer in CI from week 2 |
 | Memory too tight on 8 GB laptops | High | Measure in week 5; lower the user cap; get at least two 16 GB laptops |
-| `exact` mode makes prompts or generation too slow | Medium | Measure in week 5. If it is, give up bit-exactness openly, and compare tokens instead |
+| Replay is too slow at 14B. On an Apple M4, 1.5B in `exact` mode reads prompts at only 46–62 tokens/s, against 114 without it **[Tested]**. Scaled by file size, one lost node with two 14B chunks needs roughly 40 s per 1,000 tokens of context, added up over all users **[Estimate]** | High | Measure in week 5, before building on it. Then: replay chunks on different nodes at the same time, use bigger replay batches, lower the context cap, or give up bit-exactness openly |
+| `exact` mode makes prompts or generation too slow (generation was no slower on the M4) | Medium | Measure in week 5. If it is, give up bit-exactness openly, and compare tokens instead |
 | Mixed CPUs break parity | Medium | Identical flags; `HELLO` refuses mismatches |
 | Race conditions during recovery | High | One coordinator thread owns all plan changes; epochs on every message |
 | Slow generation in the demo | Medium | Show total throughput and recovery, not single-user speed |

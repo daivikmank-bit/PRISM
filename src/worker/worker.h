@@ -8,6 +8,7 @@
 
 #include "common/control.h"
 #include "common/socket.h"
+#include "worker/activation_log.h"
 #include "worker/stage.h"
 
 #include <map>
@@ -49,7 +50,12 @@ private:
     void    serve(Session & s);
     void    handle(Session & s, const Message & msg);
     void    load(const Message & msg);
-    void    forward(Session & s, const Message & msg);
+    // Runs a batch through `chunk` and those after it on this node, and sends
+    // the result on. `request` is the message this work belongs to.
+    void    forward(Session & s, const Message & request, uint16_t chunk, Batch in);
+    void    replay(Session & s, const Message & request);
+    void    send_to(Session & s, const Assignment & node, const Message & msg);
+    bool    is_remote(size_t chunk) const;  // true if the chunk after it is on another node
     void    reply(Session & s, const Message & msg);
     Message ack(const Message & request) const;
 
@@ -59,6 +65,7 @@ private:
     EpochGate                                  gate_;    // survives a change of coordinator
     Plan                                       plan_;
     std::map<uint16_t, std::unique_ptr<Stage>> stages_;  // by chunk number
+    std::map<uint16_t, ActivationLog>          logs_;    // what each chunk sent to another node
 };
 
 }  // namespace prism

@@ -22,8 +22,8 @@ constexpr uint8_t kMaxMsgType = static_cast<uint8_t>(MsgType::ERROR);
 enum class DType : uint16_t { F32 = 0, F16 = 1 };
 
 enum Flags : uint16_t {
-    kFlagReplay = 1 << 0,  // rebuilds a KV cache; do not forward past the rebuilt chunks
-    kFlagLast   = 1 << 1,  // final piece of a replay
+    kFlagReplay = 1 << 0,  // rebuilds a KV cache; never forwarded past the rebuilt chunks
+    kFlagPeer   = 1 << 1,  // ERROR only: another node could not be reached, this one is fine
     kFlagTopK   = 1 << 2,  // LOGITS holds n_embd TokenLogit entries per row instead of a full row of floats
 };
 

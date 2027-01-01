@@ -6,6 +6,7 @@
 #include "coord/generate.h"
 #include "coord/http_api.h"
 #include "coord/planner.h"
+#include "coord/recovery.h"
 #include "coord/scheduler.h"
 #include "coord/tokenizer.h"
 
@@ -18,25 +19,26 @@
 using namespace prism;
 
 static const char * kUsage =
-    "usage: prism_coord --listen HOST:PORT --shards DIR --nodes N --http HOST:PORT [--queue 16]\n"
+    "usage: prism_coord --listen HOST:PORT --shards DIR --nodes N --http HOST:PORT [--queue 16] [--debug on]\n"
     "       prism_coord --listen HOST:PORT --shards DIR --nodes N --prompts FILE [--max-tokens 64]\n"
     "both:  [--ctx 2048]   tokens per request, prompt included\n"
     "       [--seqs 8]     requests running at once\n"
     "       [--piece 128]  most tokens in one step\n";
 
-// Runs until a node is lost: recovery is plan weeks 8 and 9.
-static void serve_http(const Args & args, const GenerateConfig & gen, const Manifest & manifest, const Tokenizer & tok, Cluster & cluster) {
+// Runs until a node is lost: surviving that is plan week 9.
+static void serve_http(const Args & args, const GenerateConfig & gen, const Manifest & manifest, const Tokenizer & tok, Recovery & recovery) {
     SchedulerConfig cfg;
     cfg.n_seq     = gen.n_seq;
     cfg.n_ctx     = gen.n_ctx;
     cfg.n_batch   = gen.n_piece;
     cfg.max_queue = args.number("queue", cfg.max_queue, 0);
     Scheduler scheduler(cfg,
-                        {[&](const auto & refs, const auto & tokens) { return cluster.step(refs, tokens); },
-                         [&](int32_t seq) { cluster.end_seq(seq); }, [&] { cluster.idle(); }},
+                        {[&](const auto & refs, const auto & tokens) { return recovery.step(refs, tokens); },
+                         [&](int32_t seq) { recovery.end_seq(seq); }, [&] { recovery.idle(); }},
                         [&](int32_t t) { return tok.is_end(t); });
     // Spare connections, so that /health and "429 too busy" always get through.
     HttpApi           api(scheduler, tok, manifest.source, size_t(cfg.n_seq) + cfg.max_queue + 16);
+    if (args.text("debug", "off") == "on") api.allow_moves([&](const auto & to) { return recovery.move(to); });
     const auto        address = args.address("http");
     const uint16_t    port    = api.start(address.first, address.second);
     log_line("serving HTTP on " + address.first + ":" + std::to_string(port));
@@ -72,12 +74,13 @@ static void serve(const Args & args) {
     plan.n_ctx_per_seq = gen.n_ctx;
     plan.n_batch       = gen.n_piece;
     plan.chunks        = spread_evenly(manifest.chunks.size(), cluster.wait_for_nodes(n_nodes, Millis(600000)));
-    cluster.start(plan);
+    Recovery recovery(cluster);
+    recovery.start(plan);
 
-    if (http) return serve_http(args, gen, manifest, tok, cluster);
+    if (http) return serve_http(args, gen, manifest, tok, recovery);
     run_prompts(prompts, std::cout, tok, gen,
-                [&](const auto & refs, const auto & tokens) { return cluster.step(refs, tokens); },
-                [&](int32_t seq) { cluster.end_seq(seq); });
+                [&](const auto & refs, const auto & tokens) { return recovery.step(refs, tokens); },
+                [&](int32_t seq) { recovery.end_seq(seq); });
 }
 
 int main(int argc, char ** argv) {
@@ -86,7 +89,7 @@ int main(int argc, char ** argv) {
         if (level == GGML_LOG_LEVEL_ERROR) std::fputs(text, stderr);
     }, nullptr);
     try {
-        serve(Args(argc, argv, {"listen", "shards", "nodes", "prompts", "http", "queue", "max-tokens", "ctx", "seqs", "piece"}));
+        serve(Args(argc, argv, {"listen", "shards", "nodes", "prompts", "http", "queue", "debug", "max-tokens", "ctx", "seqs", "piece"}));
         return 0;
     } catch (const std::invalid_argument & e) {
         std::fprintf(stderr, "%s\n%s", e.what(), kUsage);

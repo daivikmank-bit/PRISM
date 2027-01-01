@@ -1,4 +1,5 @@
 """Starts PRISM processes for the tests that need a whole cluster."""
+import http.client
 import json
 import re
 import signal
@@ -57,7 +58,8 @@ class Coordinator:
 
 @contextmanager
 def workers(bin_dir: Path, shards: str, address: str, n: int):
-    ps = [subprocess.Popen([bin_dir / "prism_worker", "--id", f"node{i}", "--coord", address, "--listen", "127.0.0.1:0", "--shards", shards])
+    ps = [subprocess.Popen([bin_dir / "prism_worker", "--id", f"node{i}", "--coord", address, "--listen", "127.0.0.1:0", "--shards", shards,
+                            "--threads", "2"])  # CI machines have few cores
           for i in range(n)]
     try:
         yield ps
@@ -66,3 +68,64 @@ def workers(bin_dir: Path, shards: str, address: str, n: int):
         for p in ps:
             p.kill()
             p.wait()
+
+
+class Api:
+    def __init__(self, address: str):
+        self.address = address
+
+    def open(self, method: str, path: str, body=None):
+        c = http.client.HTTPConnection(self.address, timeout=300)
+        c.request(method, path, body if body is None or isinstance(body, str) else json.dumps(body), {"Content-Type": "application/json"})
+        return c, c.getresponse()
+
+    def call(self, method: str, path: str, body=None) -> tuple[int, dict]:
+        c, r = self.open(method, path, body)
+        out = json.loads(r.read())
+        c.close()
+        return r.status, out
+
+    def stream(self, path: str, body: dict):
+        """Yields each event of a streamed answer, and "[DONE]"."""
+        c, r = self.open("POST", path, {**body, "stream": True})
+        assert r.status == 200, r.read()
+        try:
+            for line in r:
+                if line.startswith(b"data: "):
+                    data = line[6:].strip().decode()
+                    yield data if data == "[DONE]" else json.loads(data)
+        finally:
+            # Both are needed to close the socket.
+            r.close()
+            c.close()
+
+    def health(self) -> dict:
+        return self.call("GET", "/health")[1]
+
+    def wait_idle(self) -> None:
+        end = time.time() + 10
+        while (h := self.health())["active"] or h["queued"]:
+            assert time.time() < end, h
+            time.sleep(0.01)
+
+
+def ask(api: Api, prompt: dict, max_tokens: int, stream: bool) -> dict:
+    """One greedy request, in the format prism_single writes."""
+    body = {"prompt": prompt.get("tokens", prompt.get("text")), "max_tokens": max_tokens, "temperature": 0, "return_tokens": True}
+    got = {"tokens": [], "logits": [], "text": "", "stop": None}
+    if stream:
+        events = list(api.stream("/v1/completions", body))
+        assert events.pop() == "[DONE]", events[-1]
+        choices = [e["choices"][0] for e in events]
+        assert all(c["finish_reason"] is None for c in choices[:-1])
+    else:
+        status, answer = api.call("POST", "/v1/completions", body)
+        assert status == 200, answer
+        choices = answer["choices"]
+        assert answer["usage"]["completion_tokens"] == len(choices[0]["tokens"])
+    for c in choices:
+        got["tokens"] += c.get("tokens", [])
+        got["logits"] += c.get("logits", [])
+        got["text"] += c["text"]
+    got["stop"] = {"stop": "end", "length": "length"}[choices[-1]["finish_reason"]]
+    return got

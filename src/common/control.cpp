@@ -76,7 +76,7 @@ Hello parse_hello(const std::string & text) {
 
 std::string to_json(const Plan & v) {
     json chunks = json::array();
-    for (const auto & c : v.chunks) chunks.push_back({{"node", c.node}, {"address", c.address}});
+    for (const auto & c : v.chunks) chunks.push_back({{"node", c.node}, {"address", c.address}, {"rebuild", c.rebuild}});
     return json{{"n_seq", v.n_seq}, {"n_ctx_per_seq", v.n_ctx_per_seq}, {"n_batch", v.n_batch},
                 {"top_k", v.top_k}, {"chunks", chunks}}.dump();
 }
@@ -89,7 +89,7 @@ Plan parse_plan(const std::string & text) {
         v.n_batch       = limited(j, "n_batch", 1u << 16);
         v.top_k         = limited(j, "top_k", 1u << 20);
         for (const auto & c : j.at("chunks")) {
-            v.chunks.push_back({c.at("node").get<std::string>(), c.at("address").get<std::string>()});
+            v.chunks.push_back({c.at("node").get<std::string>(), c.at("address").get<std::string>(), c.at("rebuild").get<bool>()});
         }
         if (v.chunks.empty()) throw std::runtime_error("bad PLAN: no chunks");
         return v;
@@ -98,7 +98,7 @@ Plan parse_plan(const std::string & text) {
 
 std::string to_json(const Ack & v) {
     json chunks = json::array();
-    for (const auto & c : v.chunks) chunks.push_back({{"chunk", c.chunk}, {"last_pos", c.last_pos}});
+    for (const auto & c : v.chunks) chunks.push_back({{"chunk", c.chunk}, {"last_pos", c.last_pos}, {"log_pos", c.log_pos}});
     return json{{"chunks", chunks}}.dump();
 }
 
@@ -106,13 +106,37 @@ Ack parse_ack(const std::string & text) {
     return parse("ACK", text, [](const json & j) {
         Ack v;
         for (const auto & c : j.at("chunks")) {
-            v.chunks.push_back({c.at("chunk").get<uint16_t>(), c.at("last_pos").get<std::vector<int32_t>>()});
+            v.chunks.push_back({c.at("chunk").get<uint16_t>(), c.at("last_pos").get<std::vector<int32_t>>(),
+                                c.at("log_pos").get<std::vector<int32_t>>()});
         }
         return v;
     });
 }
 
 std::string seq_end_json(int32_t seq) { return json{{"seq", seq}}.dump(); }
+
+std::string to_json(const ReplayRequest & v) {
+    json rows = json::array();
+    for (const auto & r : v.rows) rows.push_back({{"seq", r.seq}, {"first", r.first}, {"count", r.count}});
+    return json{{"chunk", v.chunk}, {"rows", rows}}.dump();
+}
+
+ReplayRequest parse_replay(const std::string & text) {
+    return parse("REPLAY", text, [](const json & j) {
+        ReplayRequest v;
+        j.at("chunk").get_to(v.chunk);
+        for (const auto & r : j.at("rows")) {
+            v.rows.push_back({r.at("seq").get<int32_t>(), r.at("first").get<int32_t>(), r.at("count").get<int32_t>()});
+        }
+        return v;
+    });
+}
+
+std::string trim_json(const std::vector<int32_t> & last_pos) { return json{{"last_pos", last_pos}}.dump(); }
+
+std::vector<int32_t> parse_trim(const std::string & text) {
+    return parse("TRIM", text, [](const json & j) { return j.at("last_pos").get<std::vector<int32_t>>(); });
+}
 
 int32_t parse_seq_end(const std::string & text) {
     return parse("SEQ_END", text, [](const json & j) { return j.at("seq").get<int32_t>(); });

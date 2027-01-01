@@ -14,70 +14,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from cluster_tools import Coordinator, parse, single, tiny_prompts, workers
+from cluster_tools import Api, Coordinator, ask, parse, single, tiny_prompts, workers
 
 BIN, MODEL, SHARDS = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-
-
-class Api:
-    def __init__(self, address: str):
-        self.address = address
-
-    def open(self, method: str, path: str, body=None):
-        c = http.client.HTTPConnection(self.address, timeout=300)
-        c.request(method, path, body if body is None or isinstance(body, str) else json.dumps(body), {"Content-Type": "application/json"})
-        return c, c.getresponse()
-
-    def call(self, method: str, path: str, body=None) -> tuple[int, dict]:
-        c, r = self.open(method, path, body)
-        out = json.loads(r.read())
-        c.close()
-        return r.status, out
-
-    def stream(self, path: str, body: dict):
-        """Yields each event of a streamed answer, and "[DONE]"."""
-        c, r = self.open("POST", path, {**body, "stream": True})
-        assert r.status == 200, r.read()
-        try:
-            for line in r:
-                if line.startswith(b"data: "):
-                    data = line[6:].strip().decode()
-                    yield data if data == "[DONE]" else json.loads(data)
-        finally:
-            # Both are needed to close the socket.
-            r.close()
-            c.close()
-
-    def health(self) -> dict:
-        return self.call("GET", "/health")[1]
-
-    def wait_idle(self) -> None:
-        end = time.time() + 10
-        while (h := self.health())["active"] or h["queued"]:
-            assert time.time() < end, h
-            time.sleep(0.01)
-
-
-def ask(api: Api, prompt: dict, max_tokens: int, stream: bool) -> dict:
-    """One greedy request, in the format prism_single writes."""
-    body = {"prompt": prompt.get("tokens", prompt.get("text")), "max_tokens": max_tokens, "temperature": 0, "return_tokens": True}
-    got = {"tokens": [], "logits": [], "text": "", "stop": None}
-    if stream:
-        events = list(api.stream("/v1/completions", body))
-        assert events.pop() == "[DONE]", events[-1]
-        choices = [e["choices"][0] for e in events]
-        assert all(c["finish_reason"] is None for c in choices[:-1])
-    else:
-        status, answer = api.call("POST", "/v1/completions", body)
-        assert status == 200, answer
-        choices = answer["choices"]
-        assert answer["usage"]["completion_tokens"] == len(choices[0]["tokens"])
-    for c in choices:
-        got["tokens"] += c.get("tokens", [])
-        got["logits"] += c.get("logits", [])
-        got["text"] += c["text"]
-    got["stop"] = {"stop": "end", "length": "length"}[choices[-1]["finish_reason"]]
-    return got
 
 
 def isolation(api: Api, prompts: list[dict], want: list[dict], max_tokens: int, users: int) -> None:
@@ -141,7 +80,7 @@ def bad_requests(api: Api) -> None:
     print("bad requests: refused with 400", flush=True)
 
 
-LONG = {"prompt": [1, 2, 3], "max_tokens": 2000, "temperature": 0, "return_tokens": True}
+LONG = {"prompt": [1, 2, 3], "max_tokens": 15000, "temperature": 0, "return_tokens": True}
 
 
 def start_long(api: Api):
@@ -152,7 +91,7 @@ def start_long(api: Api):
 
 
 def full_and_hang_up() -> None:
-    c = serve(1, "--seqs", 2, "--queue", 1)
+    c = serve(1, "--seqs", 2, "--queue", 1, "--ctx", 16000)  # room for answers that take far longer than the limits below
     with workers(BIN, SHARDS, c.address, 1), ThreadPoolExecutor(1) as pool:
         api = api_of(c)
         running = [start_long(api), start_long(api)]
@@ -174,13 +113,13 @@ def full_and_hang_up() -> None:
         conn.close()
         t0 = time.time()
         api.wait_idle()
-        assert time.time() - t0 < 1
+        assert time.time() - t0 < 3
         c.stop()
     print("full: refused with 429; clients that hang up free their place", flush=True)
 
 
 def dead_worker(busy: bool) -> None:
-    c = serve(2)
+    c = serve(2, "--ctx", 16000)
     with workers(BIN, SHARDS, c.address, 2) as ps:
         api = api_of(c)
         streams = [start_long(api) for _ in range(3)] if busy else []

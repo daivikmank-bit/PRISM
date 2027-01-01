@@ -4,6 +4,8 @@
 
 namespace prism {
 
+static const int kGrowRows = 128;
+
 int32_t ActivationLog::last_pos(int32_t seq) const {
     const auto it = rows_.find(seq);
     return it == rows_.end() ? -1 : static_cast<int32_t>(it->second.size() / n_embd_) - 1;
@@ -19,6 +21,8 @@ void ActivationLog::append(const std::vector<TokenRef> & refs, const std::vector
     for (size_t i = 0; i < refs.size(); ++i) {
         const auto row = rows.begin() + static_cast<std::ptrdiff_t>(i * n_embd_);
         auto &     dst = rows_[refs[i].seq];
+        // Doubling, the default, could hold twice the memory the plan allows for.
+        if (dst.capacity() < dst.size() + n_embd_) dst.reserve(dst.size() + size_t(kGrowRows) * n_embd_);
         dst.insert(dst.end(), row, row + n_embd_);
     }
 }

@@ -16,4 +16,14 @@ std::vector<Assignment> spread_evenly(size_t n_chunks, const std::vector<Assignm
     return out;
 }
 
+std::vector<bool> chunks_to_rebuild(const std::vector<ChunkState> & now, const std::vector<std::string> & owners) {
+    if (now.size() != owners.size()) throw std::invalid_argument("one owner is needed for every chunk");
+    std::vector<bool> out(now.size());
+    for (size_t c = now.size(); c-- > 0;) {
+        const bool feeds_rebuild = c + 1 < now.size() && out[c + 1];
+        out[c] = !now[c].valid || now[c].node != owners[c] || (feeds_rebuild && !now[c].logged);
+    }
+    return out;
+}
+
 }  // namespace prism

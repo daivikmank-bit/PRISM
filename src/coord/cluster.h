@@ -37,6 +37,11 @@ struct NodeLost : std::runtime_error {
     std::string node;
 };
 
+// step() gave up because its caller asked it to.
+struct Interrupted : std::runtime_error {
+    Interrupted() : std::runtime_error("interrupted") {}
+};
+
 class Cluster {
 public:
     // `chunk_hashes` comes from the manifest; workers with other files are refused.
@@ -47,10 +52,19 @@ public:
 
     // Returns the nodes in order of their IDs once `count` have joined.
     std::vector<Assignment> wait_for_nodes(size_t count, Millis timeout);
-    // Sends the plan and waits until every node has loaded its chunks.
-    void start(const Plan & plan);
-    // Runs one batch through the whole pipeline.
-    TopRows step(const std::vector<TokenRef> & refs, const std::vector<int32_t> & tokens);
+    // Starts a new epoch and waits until every node has loaded its chunks. Work
+    // from older epochs is abandoned. No node can join after the first plan.
+    std::map<std::string, Ack> change_plan(const Plan & plan);
+    // Sends a control message to every node and waits for all the ACKs.
+    std::map<std::string, Ack> ask_all(MsgType type, const std::string & body);
+    // Runs one batch through the whole pipeline. Throws Interrupted if `*stop`
+    // becomes true; call wake() after setting it. The batch may then have
+    // reached some chunks and not others.
+    TopRows step(const std::vector<TokenRef> & refs, const std::vector<int32_t> & tokens, const std::atomic<bool> * stop = nullptr);
+    void    wake();  // any thread
+    // Feeds committed tokens to a rebuilt chunk: from `tokens` for chunk 0, and
+    // from the log of the chunk before it for the others.
+    void replay(uint16_t chunk, const std::vector<ReplayRequest::Rows> & rows, const std::vector<std::vector<int32_t>> & tokens);
     // Frees a sequence on every node. Its ID can be used again afterwards.
     void end_seq(int32_t seq);
 
@@ -66,7 +80,7 @@ private:
         std::atomic<bool> drop{false};  // tells the reader thread to let go
     };
     struct Event {
-        std::shared_ptr<Peer> peer;
+        std::shared_ptr<Peer> peer;  // null: only there to wake up the main thread
         bool                  closed = false;
         std::string           why;
         Message               msg;
@@ -85,7 +99,6 @@ private:
     std::string refusal(const Hello & hello) const;
     void        remove(const std::string & id, const std::string & how);
     void        send(const std::string & id, const Message & msg);
-    // Sends `msg` to every node in the plan and returns their ACKs.
     std::map<std::string, Ack> ask_all(MsgType type, const std::string & body, Millis timeout);
 
     Listener &                     listener_;
@@ -95,7 +108,11 @@ private:
     BoundedQueue<Event>            events_{256};
     std::map<std::string, Node>    nodes_;
     Plan                           plan_;
-    std::set<std::string>          in_plan_;  // empty until start()
+    std::set<std::string>          in_plan_;  // every node that got the plan, also those without chunks
+    // A node could not reach another. Usually that one has died, and its own
+    // connection or heartbeat will say so within this time.
+    std::string                           suspicion_;
+    std::chrono::steady_clock::time_point suspicion_ends_;
     uint64_t                       epoch_    = 0;
     uint64_t                       batch_id_ = 0;
 

@@ -29,6 +29,7 @@ if(PRISM_ENGINE)
     endif()
     add_custom_command(OUTPUT ${dir}/manifest.json ${prepare}
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/split_gguf.py ${model} ${dir} --ranges 0-3,3-6,6-8
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/split_gguf.py ${model} ${dir}/eight --chunks 8
       DEPENDS make_tiny_model.py ${CMAKE_SOURCE_DIR}/tools/split_gguf.py quantize VERBATIM)
     add_custom_target(model_${variant} ALL DEPENDS ${dir}/manifest.json)
     add_test(NAME parity_${variant} COMMAND test_parity ${model} ${dir} 3)
@@ -41,4 +42,7 @@ if(PRISM_ENGINE)
       ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/q4.gguf ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m)
     set_tests_properties(${name} PROPERTIES TIMEOUT 600 RUN_SERIAL ON)
   endforeach()
+  add_test(NAME recovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_recovery.py
+    ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/q4.gguf ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/eight)
+  set_tests_properties(recovery PROPERTIES TIMEOUT 600 RUN_SERIAL ON)
 endif()

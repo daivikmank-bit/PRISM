@@ -293,6 +293,29 @@ void HttpApi::add_routes() {
     });
 }
 
+void HttpApi::allow_moves(std::function<RecoveryReport(const std::map<uint16_t, std::string> &)> move) {
+    server_->Post("/debug/move", [move](const httplib::Request & req, httplib::Response & res) {
+        try {
+            const json                      body = json::parse(req.body);
+            std::map<uint16_t, std::string> to;
+            for (const auto & [chunk, node] : body.at("chunks").items()) {
+                if (chunk.empty() || chunk.size() > 4 || chunk.find_first_not_of("0123456789") != std::string::npos) throw std::invalid_argument("bad chunk number");
+                to[uint16_t(std::stoi(chunk))] = node.get<std::string>();
+            }
+            const RecoveryReport r = move(to);
+            res.set_content(dump({{"epoch", r.epoch}, {"rebuilt", r.rebuilt}, {"rolled_back", r.rolled_back}, {"replayed", r.replayed},
+                                  {"load_ms", r.load_ms}, {"rollback_ms", r.rollback_ms}, {"replay_ms", r.replay_ms}, {"verify_ms", r.verify_ms}}),
+                            "application/json");
+        } catch (const json::exception & e) {
+            send_error(res, 400, e.what(), "invalid_request_error");
+        } catch (const std::invalid_argument & e) {
+            send_error(res, 400, e.what(), "invalid_request_error");
+        } catch (const std::runtime_error & e) {
+            send_error(res, 503, e.what(), "server_error");
+        }
+    });
+}
+
 uint16_t HttpApi::start(const std::string & host, uint16_t port) {
     const int bound = port == 0 ? server_->bind_to_any_port(host) : server_->bind_to_port(host, port) ? port : -1;
     if (bound <= 0) throw std::runtime_error("cannot listen for HTTP on " + host + ":" + std::to_string(port));

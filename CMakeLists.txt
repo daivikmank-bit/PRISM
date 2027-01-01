@@ -57,7 +57,7 @@ endif()
 add_library(prism_net STATIC
   src/common/control.cpp src/common/log.cpp src/common/protocol.cpp src/common/socket.cpp
   src/coord/cluster.cpp src/coord/membership.cpp src/coord/planner.cpp
-  src/coord/sampler.cpp src/coord/scheduler.cpp
+  src/coord/recovery.cpp src/coord/sampler.cpp src/coord/scheduler.cpp
   src/worker/activation_log.cpp)
 target_include_directories(prism_net PUBLIC src)
 target_include_directories(prism_net SYSTEM PUBLIC ${LLAMA_DIR}/vendor)  # nlohmann/json

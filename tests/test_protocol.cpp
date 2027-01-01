@@ -140,6 +140,11 @@ static void activation_log() {
     CHECK((log.read(0, 1, 1) == std::vector<float>{7, 8}));
     log.clear(0);
     CHECK(log.last_pos(0) == -1);
+
+    // Memory must stay close to the rows held: laptops have little to spare.
+    ActivationLog big(16);
+    for (int pos = 0; pos < 2000; ++pos) big.append({{0, pos}}, std::vector<float>(16, float(pos)));
+    CHECK(big.bytes() <= (2000 + 128) * 16 * sizeof(float) && big.read(0, 1999, 1)[0] == 1999);
 }
 
 int main() {

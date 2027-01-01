@@ -4,6 +4,7 @@
 #include "common/log.h"
 #include "common/queue.h"
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <mutex>
@@ -19,6 +20,11 @@ static const Millis kRetry(1000);
 
 // The coordinator has gone, or this node has to join again.
 struct SessionOver : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// The fault is most likely the other node's.
+struct PeerUnreachable : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
@@ -50,6 +56,7 @@ struct Worker::Session {
             const IoStatus s = coord.recv(e.msg, kPoll);
             if (s == IoStatus::TIMEOUT) continue;
             if (s != IoStatus::OK) e.over = s == IoStatus::CLOSED ? "the coordinator closed the connection" : "unreadable data: " + coord.error();
+            if (s == IoStatus::OK && e.msg.type() == MsgType::PLAN) newest_epoch = e.msg.hdr.epoch;
             const bool last = s != IoStatus::OK;
             if (!inbox.push(std::move(e)) || last) return;
         }
@@ -100,6 +107,7 @@ struct Worker::Session {
     Connection               coord;  // read by its thread, written by the main thread
     BoundedQueue<Event>      inbox{64};
     std::atomic<bool>        stop{false};
+    std::atomic<uint64_t>    newest_epoch{0};  // of a PLAN that may still be waiting in the inbox
     std::vector<std::thread> threads;
     std::vector<std::thread> readers;  // touched only by the accept thread until it ends
     std::map<std::string, std::unique_ptr<Connection>> peers;  // outgoing, by address
@@ -128,6 +136,7 @@ void Worker::run() {
             problem = e.what();
         }
         stages_.clear();
+        logs_.clear();
         if (problem != last_problem) log_line(problem + "; trying to join again");
         last_problem = problem;
         std::this_thread::sleep_for(kRetry);
@@ -165,6 +174,7 @@ void Worker::serve(Session & s) {
             log_line(std::string("error: ") + err.what());
             Message m      = make_control(MsgType::ERROR, gate_.current(), err.what());
             m.hdr.batch_id = e.msg.hdr.batch_id;
+            if (dynamic_cast<const PeerUnreachable *>(&err)) m.hdr.flags = kFlagPeer;
             reply(s, m);
         }
     }
@@ -177,6 +187,8 @@ void Worker::handle(Session & s, const Message & msg) {
         reply(s, ack(msg));
         return;
     }
+    // A newer plan is already in the inbox: do not spend time on a lost batch.
+    if (msg.hdr.epoch < s.newest_epoch) return;
     switch (gate_.check(msg.hdr.epoch)) {
         case EpochGate::Verdict::ACCEPT: break;
         case EpochGate::Verdict::STALE:
@@ -187,12 +199,34 @@ void Worker::handle(Session & s, const Message & msg) {
     }
     switch (msg.type()) {
         case MsgType::TOKENS:
+            if (msg.hdr.dst_chunk != 0) throw std::runtime_error("only chunk 0 takes tokens");
+            forward(s, msg, 0, Batch{msg.refs(), msg.tokens(), {}});
+            return;
         case MsgType::ACT:
-            forward(s, msg);
+            if (msg.hdr.dst_chunk == 0) throw std::runtime_error("chunk 0 does not take activations");
+            forward(s, msg, msg.hdr.dst_chunk, Batch{msg.refs(), {}, msg.floats()});
+            return;
+        case MsgType::REPLAY:
+            replay(s, msg);
+            return;
+        case MsgType::TRIM: {
+            const std::vector<int32_t> last_pos = parse_trim(msg.text());
+            for (size_t seq = 0; seq < last_pos.size(); ++seq) {
+                for (auto & entry : stages_) entry.second->trim(int32_t(seq), last_pos[seq]);
+                for (auto & entry : logs_) entry.second.trim(int32_t(seq), last_pos[seq]);
+            }
+            reply(s, ack(msg));
+            return;
+        }
+        case MsgType::RESUME:
+            // A log is needed until every chunk is rebuilt, even if its hop is now local.
+            for (auto it = logs_.begin(); it != logs_.end();) it = is_remote(it->first) ? std::next(it) : logs_.erase(it);
+            reply(s, ack(msg));
             return;
         case MsgType::SEQ_END: {
             const int32_t seq = parse_seq_end(msg.text());
             for (auto & entry : stages_) entry.second->clear(seq);
+            for (auto & entry : logs_) entry.second.clear(seq);
             reply(s, ack(msg));
             return;
         }
@@ -201,62 +235,96 @@ void Worker::handle(Session & s, const Message & msg) {
     }
 }
 
+bool Worker::is_remote(size_t chunk) const { return chunk + 1 < plan_.chunks.size() && plan_.chunks[chunk + 1].node != cfg_.node; }
+
 void Worker::load(const Message & msg) {
     if (!gate_.advance(msg.hdr.epoch)) throw std::runtime_error("the plan is not newer than epoch " + std::to_string(gate_.current()));
-    plan_ = Plan{};
-    stages_.clear();
     Plan         plan  = parse_plan(msg.text());
     const size_t count = plan.chunks.size();
     if (count != manifest_.chunks.size()) throw std::runtime_error("the plan has a different number of chunks");
+    plan_ = std::move(plan);
 
+    // Free memory first: the chunks that leave may be what makes room for the new ones.
+    for (auto it = stages_.begin(); it != stages_.end();) {
+        if (plan_.chunks[it->first].node == cfg_.node) { ++it; continue; }
+        logs_.erase(it->first);
+        it = stages_.erase(it);
+    }
     StageConfig cfg;
-    cfg.n_seq         = plan.n_seq;
-    cfg.n_ctx_per_seq = plan.n_ctx_per_seq;
-    cfg.n_batch       = plan.n_batch;
+    cfg.n_seq         = plan_.n_seq;
+    cfg.n_ctx_per_seq = plan_.n_ctx_per_seq;
+    cfg.n_batch       = plan_.n_batch;
     cfg.n_threads     = cfg_.n_threads;
     for (size_t i = 0; i < count; ++i) {
-        if (plan.chunks[i].node != cfg_.node) continue;
+        const auto chunk = static_cast<uint16_t>(i);
+        if (plan_.chunks[i].node != cfg_.node) continue;
+        if (!plan_.chunks[i].rebuild) {
+            if (!stages_.count(chunk)) throw std::runtime_error("chunk " + std::to_string(i) + " should already be here, but is not");
+            continue;
+        }
         const StageRole role = count == 1 ? StageRole::FULL : i == 0 ? StageRole::FIRST : i + 1 == count ? StageRole::LAST : StageRole::MIDDLE;
-        stages_[static_cast<uint16_t>(i)] = std::make_unique<Stage>(manifest_.chunks[i].path, role, cfg);
+        logs_.erase(chunk);
+        stages_.erase(chunk);
+        auto & stage = stages_[chunk] = std::make_unique<Stage>(manifest_.chunks[i].path, role, cfg);
+        if (is_remote(i)) logs_.emplace(chunk, ActivationLog(stage->n_embd()));
         log_line("epoch " + std::to_string(msg.hdr.epoch) + ": loaded chunk " + std::to_string(i));
     }
-    plan_ = std::move(plan);
 }
 
-// Runs the batch through every chunk this node has in a row, then sends it on.
-void Worker::forward(Session & s, const Message & msg) {
-    const Header h     = msg.hdr;
-    const bool   first = h.dst_chunk == 0;
-    if (first != (msg.type() == MsgType::TOKENS)) throw std::runtime_error("chunk 0 takes tokens and the others take activations");
-
-    Batch in{msg.refs(), {}, {}};
-    if (first) in.tokens = msg.tokens();
-    else       in.embd   = msg.floats();
-
-    for (uint16_t chunk = h.dst_chunk;; ++chunk) {
+void Worker::forward(Session & s, const Message & request, uint16_t chunk, Batch in) {
+    const Header h      = request.hdr;
+    const bool   replay = h.flags & kFlagReplay;
+    for (;; ++chunk) {
         const auto it = stages_.find(chunk);
         if (it == stages_.end()) throw std::runtime_error("chunk " + std::to_string(chunk) + " is not loaded here");
         Output out = it->second->decode(in);
 
-        if (size_t(chunk) + 1 == plan_.chunks.size()) {
-            reply(s, make_top(kCoordinator, h.epoch, h.batch_id, top_rows(out.refs, out.width, out.rows, plan_.top_k)));
-            return;
-        }
-        const Assignment & next = plan_.chunks[size_t(chunk) + 1];
-        if (next.node != cfg_.node) {
-            auto & peer = s.peers[next.address];
-            if (!peer) {
-                const auto [host, port] = Args::parse_address(next.address);
-                peer = std::make_unique<Connection>(connect_to(host, port, kConnect));
-            }
-            const Message act = make_rows(MsgType::ACT, static_cast<uint16_t>(chunk + 1), h.epoch, h.batch_id, out.refs, out.width, out.rows);
-            if (peer->send(act, cfg_.send_timeout) != IoStatus::OK) {
-                s.peers.erase(next.address);
-                throw std::runtime_error("cannot send to node " + next.node + " at " + next.address);
-            }
-            return;
+        const bool last = size_t(chunk) + 1 == plan_.chunks.size();
+        if (is_remote(chunk)) logs_.at(chunk).append(out.refs, out.rows);
+        // The next chunk has seen a replay before, unless it is being rebuilt here too.
+        if (replay && (last || is_remote(chunk) || !plan_.chunks[size_t(chunk) + 1].rebuild)) return reply(s, ack(request));
+        if (last) return reply(s, make_top(kCoordinator, h.epoch, h.batch_id, top_rows(out.refs, out.width, out.rows, plan_.top_k)));
+        if (is_remote(chunk)) {
+            return send_to(s, plan_.chunks[size_t(chunk) + 1],
+                           make_rows(MsgType::ACT, static_cast<uint16_t>(chunk + 1), h.epoch, h.batch_id, out.refs, out.width, out.rows));
         }
         in = Batch{std::move(out.refs), {}, std::move(out.rows)};
+    }
+}
+
+// Sends part of a log to the chunk after it, which may be on this node by now.
+void Worker::replay(Session & s, const Message & request) {
+    const ReplayRequest r   = parse_replay(request.text());
+    const auto          log = logs_.find(r.chunk);
+    if (log == logs_.end()) throw std::runtime_error("there is no activation log for chunk " + std::to_string(r.chunk));
+    Batch batch;
+    for (const auto & range : r.rows) {
+        const auto rows = log->second.read(range.seq, range.first, range.count);
+        for (int32_t i = 0; i < range.count; ++i) batch.refs.push_back({range.seq, range.first + i});
+        batch.embd.insert(batch.embd.end(), rows.begin(), rows.end());
+    }
+    const auto next   = static_cast<uint16_t>(r.chunk + 1);
+    Message    msg    = make_rows(MsgType::ACT, next, request.hdr.epoch, request.hdr.batch_id, batch.refs,
+                                  static_cast<uint32_t>(batch.embd.size() / std::max<size_t>(1, batch.refs.size())), batch.embd);
+    msg.hdr.flags = kFlagReplay;
+    if (is_remote(r.chunk)) send_to(s, plan_.chunks[next], msg);
+    else                    forward(s, msg, next, std::move(batch));
+}
+
+void Worker::send_to(Session & s, const Assignment & node, const Message & msg) {
+    const std::string what = "cannot send to node " + node.node + " at " + node.address;
+    auto &            peer = s.peers[node.address];
+    if (!peer) {
+        const auto [host, port] = Args::parse_address(node.address);
+        try {
+            peer = std::make_unique<Connection>(connect_to(host, port, kConnect));
+        } catch (const std::runtime_error & e) {
+            throw PeerUnreachable(what + ": " + e.what());
+        }
+    }
+    if (peer->send(msg, cfg_.send_timeout) != IoStatus::OK) {
+        s.peers.erase(node.address);
+        throw PeerUnreachable(what);
     }
 }
 
@@ -267,8 +335,12 @@ void Worker::reply(Session & s, const Message & msg) {
 Message Worker::ack(const Message & request) const {
     Ack body;
     for (const auto & [chunk, stage] : stages_) {
-        Ack::Chunk c{chunk, {}};
-        for (uint32_t seq = 0; seq < plan_.n_seq; ++seq) c.last_pos.push_back(stage->last_pos(static_cast<int32_t>(seq)));
+        Ack::Chunk c{chunk, {}, {}};
+        const auto log = logs_.find(chunk);
+        for (int32_t seq = 0; seq < static_cast<int32_t>(plan_.n_seq); ++seq) {
+            c.last_pos.push_back(stage->last_pos(seq));
+            if (log != logs_.end()) c.log_pos.push_back(log->second.last_pos(seq));
+        }
         body.chunks.push_back(std::move(c));
     }
     Message m      = make_control(MsgType::ACK, request.hdr.epoch, to_json(body));

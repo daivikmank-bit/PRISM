@@ -24,4 +24,13 @@ jobs:
       - run: python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt && echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: cmake -G Ninja -B build ${{ matrix.flags }}
       - run: ninja -C build
-      - run: ctest --test-dir build --output-on-failure -j2
+      - run: ctest --test-dir build --output-on-failure -j2 | tee ctest.log
+        shell: bash  # stops on a failure inside the pipe
+      - name: Show the failure on the summary page
+        if: failure()
+        run: |
+          test -f ctest.log || exit 0
+          python3 - <<'END'
+          text = open("ctest.log", errors="replace").read()[-6000:]
+          print("::error title=Tests failed::" + text.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
+          END
