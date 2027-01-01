@@ -42,6 +42,10 @@ if(PRISM_ENGINE)
       ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/q4.gguf ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m)
     set_tests_properties(${name} PROPERTIES TIMEOUT 600 RUN_SERIAL ON)
   endforeach()
+  add_test(NAME fault_run COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/bench/fault_run.py --bin ${CMAKE_BINARY_DIR}
+    --model ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/q4.gguf --shards ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/eight
+    --prompts ${CMAKE_CURRENT_SOURCE_DIR}/tiny_prompts.jsonl --kills 5 --every 0.3 --max-tokens 100)
+  set_tests_properties(fault_run PROPERTIES TIMEOUT 600 RUN_SERIAL ON)
   foreach(name recovery failover)
     add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_${name}.py
       ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/q4.gguf ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/eight)

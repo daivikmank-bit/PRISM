@@ -35,6 +35,12 @@ struct Hello {
     std::vector<std::string> chunks;         // SHA-256 of each chunk file, from the manifest
 };
 
+struct Heartbeat {
+    std::string node;
+    uint64_t    rss_bytes = 0;  // memory of the worker process, 0 if unknown
+    uint32_t    queue     = 0;  // messages it has not started on
+};
+
 struct Assignment {
     std::string node;
     std::string address;
@@ -69,6 +75,7 @@ struct ReplayRequest {
 };
 
 std::string to_json(const Hello & v);
+std::string to_json(const Heartbeat & v);
 std::string to_json(const Plan & v);
 std::string to_json(const Ack & v);
 std::string to_json(const ReplayRequest & v);
@@ -76,6 +83,7 @@ std::string seq_end_json(int32_t seq);
 std::string trim_json(const std::vector<int32_t> & last_pos);  // one entry per sequence
 
 Hello   parse_hello(const std::string & text);
+Heartbeat parse_heartbeat(const std::string & text);
 Plan    parse_plan(const std::string & text);
 Ack     parse_ack(const std::string & text);
 int32_t parse_seq_end(const std::string & text);

@@ -56,7 +56,7 @@ endif()
 
 add_library(prism_net STATIC
   src/common/control.cpp src/common/log.cpp src/common/protocol.cpp src/common/socket.cpp
-  src/coord/cluster.cpp src/coord/membership.cpp src/coord/planner.cpp
+  src/coord/cluster.cpp src/coord/membership.cpp src/coord/metrics.cpp src/coord/planner.cpp
   src/coord/recovery.cpp src/coord/sampler.cpp src/coord/scheduler.cpp
   src/worker/activation_log.cpp)
 target_include_directories(prism_net PUBLIC src)
@@ -83,7 +83,13 @@ if(PRISM_ENGINE)
 
   add_executable(prism_worker src/worker/worker_main.cpp)
   target_compile_definitions(prism_worker PRIVATE PRISM_BUILD_ID="${build_id}")
+  # The dashboard is one file, compiled into the coordinator.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS dashboard/index.html)
+  file(READ dashboard/index.html DASHBOARD_HTML)
+  file(CONFIGURE OUTPUT generated/coord/dashboard.h @ONLY CONTENT
+    "static const char kDashboard[] = R\"PRISM(@DASHBOARD_HTML@)PRISM\";\n")
   add_executable(prism_coord src/coord/coord_main.cpp src/coord/http_api.cpp)
+  target_include_directories(prism_coord PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
   target_link_libraries(prism_coord PRIVATE prism_httplib)
   add_executable(prism_single tools/single.cpp)
   foreach(program prism_worker prism_coord prism_single)

@@ -78,6 +78,14 @@ Hello parse_hello(const std::string & text) {
     });
 }
 
+std::string to_json(const Heartbeat & v) { return json{{"node", v.node}, {"rss_bytes", v.rss_bytes}, {"queue", v.queue}}.dump(); }
+
+Heartbeat parse_heartbeat(const std::string & text) {
+    return parse("HEARTBEAT", text, [](const json & j) {
+        return Heartbeat{j.at("node").get<std::string>(), j.at("rss_bytes").get<uint64_t>(), j.at("queue").get<uint32_t>()};
+    });
+}
+
 std::string to_json(const Plan & v) {
     json chunks = json::array();
     for (const auto & c : v.chunks) chunks.push_back({{"node", c.node}, {"address", c.address}, {"rebuild", c.rebuild}});

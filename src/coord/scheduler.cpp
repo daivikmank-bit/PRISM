@@ -30,7 +30,10 @@ std::shared_ptr<Stream> Scheduler::submit(Request request) {
     std::lock_guard<std::mutex> lock(mu_);
     if (stop_) throw Stopped("the cluster is not serving");
     // Free sequences count as room: run() may not have picked up the queue yet.
-    if (n_active_ + queue_.size() >= size_t(cfg_.n_seq) + cfg_.max_queue) throw Busy("too many requests are waiting");
+    if (counts_.active + queue_.size() >= size_t(cfg_.n_seq) + cfg_.max_queue) {
+        ++counts_.refused;
+        throw Busy("too many requests are waiting");
+    }
     queue_.push_back(std::move(job));
     work_.notify_one();
     return stream;
@@ -38,7 +41,9 @@ std::shared_ptr<Stream> Scheduler::submit(Request request) {
 
 Scheduler::Counts Scheduler::counts() const {
     std::lock_guard<std::mutex> lock(mu_);
-    return {n_active_, queue_.size()};
+    Counts out = counts_;
+    out.queued = queue_.size();
+    return out;
 }
 
 void Scheduler::stop() {
@@ -68,7 +73,9 @@ void Scheduler::run() {
 
 void Scheduler::admit() {
     std::lock_guard<std::mutex> lock(mu_);
-    queue_.erase(std::remove_if(queue_.begin(), queue_.end(), [](const auto & j) { return j->stream->cancelled_.load(); }), queue_.end());
+    const auto gone = std::remove_if(queue_.begin(), queue_.end(), [](const auto & j) { return j->stream->cancelled_.load(); });
+    counts_.cancelled += uint64_t(queue_.end() - gone);
+    queue_.erase(gone, queue_.end());
     while (!free_.empty() && !queue_.empty()) {
         auto job = std::move(queue_.front());
         queue_.pop_front();
@@ -76,10 +83,11 @@ void Scheduler::admit() {
         free_.pop_back();
         active_.push_back(std::move(job));
     }
-    n_active_ = active_.size();
+    counts_.active = active_.size();
 }
 
 void Scheduler::step() {
+    uint64_t                               n_prompt = 0, n_new = 0;
     std::vector<TokenRef>                  refs;
     std::vector<int32_t>                   tokens;
     std::vector<std::pair<Job *, TokenRef>> expected;  // one logits row per job in the batch
@@ -99,6 +107,7 @@ void Scheduler::step() {
         const uint32_t left = job->last >= 0 ? 0 : uint32_t(job->request.prompt.size()) - job->n_in;
         const uint32_t n    = std::min(left, cfg_.n_batch - uint32_t(refs.size()));
         if (n > 0) add(*job, job->request.prompt.data() + job->n_in, n);
+        n_prompt += n;
     }
 
     const TopRows top = pipeline_.step(refs, tokens);
@@ -109,9 +118,12 @@ void Scheduler::step() {
     for (auto & [job, ref] : expected) {
         const auto row = std::find(top.refs.begin(), top.refs.end(), ref);
         if (row == top.refs.end()) throw std::runtime_error("the logits are for the wrong position");
-        const bool in_prompt = job->n_in < job->request.prompt.size();
-        if (!in_prompt && accept(*job, top, size_t(row - top.refs.begin()))) ended.push_back(job->seq);
+        if (job->n_in < job->request.prompt.size()) continue;  // more of the prompt to come
+        const uint32_t before = job->n_out;
+        if (accept(*job, top, size_t(row - top.refs.begin()))) ended.push_back(job->seq);
+        n_new += job->n_out - before;
     }
+    const size_t n_done = ended.size();
     // Includes requests that were cancelled but had no row in this batch.
     for (const auto & job : active_) {
         if (job->stream->cancelled_ && std::find(ended.begin(), ended.end(), job->seq) == ended.end()) ended.push_back(job->seq);
@@ -126,7 +138,11 @@ void Scheduler::step() {
         free_.push_back(seq);
     }
     std::lock_guard<std::mutex> lock(mu_);
-    n_active_ = active_.size();
+    counts_.active = active_.size();
+    counts_.done += n_done;
+    counts_.cancelled += ended.size() - n_done;
+    counts_.tokens_in += n_prompt;
+    counts_.tokens_out += n_new;
 }
 
 bool Scheduler::accept(Job & job, const TopRows & top, size_t row) {
@@ -150,7 +166,7 @@ void Scheduler::fail_all(const std::string & why) {
     for (auto & job : queue_) job->stream->events_.push({Stream::Event::Kind::FAILED, {}, why});
     active_.clear();
     queue_.clear();
-    n_active_ = 0;
+    counts_.active = 0;
 }
 
 }  // namespace prism

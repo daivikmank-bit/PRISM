@@ -5,6 +5,7 @@
 #include "coord/cluster.h"
 #include "coord/generate.h"
 #include "coord/http_api.h"
+#include "coord/metrics.h"
 #include "coord/planner.h"
 #include "coord/recovery.h"
 #include "coord/scheduler.h"
@@ -19,14 +20,14 @@
 using namespace prism;
 
 static const char * kUsage =
-    "usage: prism_coord --listen HOST:PORT --shards DIR --nodes N --http HOST:PORT [--queue 16] [--debug on]\n"
+    "usage: prism_coord --listen HOST:PORT --shards DIR --nodes N --http HOST:PORT [--queue 16] [--debug on] [--rebalance off]\n"
     "       prism_coord --listen HOST:PORT --shards DIR --nodes N --prompts FILE [--max-tokens 64]\n"
     "both:  [--ctx 2048]   tokens per request, prompt included\n"
     "       [--seqs 8]     requests running at once\n"
     "       [--piece 128]  most tokens in one step\n";
 
 // Runs until something fails that recovery cannot repair.
-static void serve_http(const Args & args, const GenerateConfig & gen, const Manifest & manifest, const Tokenizer & tok, Recovery & recovery) {
+static void serve_http(const Args & args, const GenerateConfig & gen, const Manifest & manifest, const Tokenizer & tok, const Cluster & cluster, Recovery & recovery) {
     SchedulerConfig cfg;
     cfg.n_seq     = gen.n_seq;
     cfg.n_ctx     = gen.n_ctx;
@@ -39,6 +40,7 @@ static void serve_http(const Args & args, const GenerateConfig & gen, const Mani
     // Spare connections, so that /health and "429 too busy" always get through.
     HttpApi           api(scheduler, tok, manifest.source, size_t(cfg.n_seq) + cfg.max_queue + 16);
     if (args.text("debug", "off") == "on") api.allow_moves([&](const auto & to) { return recovery.move(to); });
+    api.serve_dashboard([&] { return metrics_json(manifest.source, scheduler, cluster, recovery); });
     const auto        address = args.address("http");
     const uint16_t    port    = api.start(address.first, address.second);
     log_line("serving HTTP on " + address.first + ":" + std::to_string(port));
@@ -74,10 +76,10 @@ static void serve(const Args & args) {
     plan.n_ctx_per_seq = gen.n_ctx;
     plan.n_batch       = gen.n_piece;
     plan.chunks        = spread_evenly(manifest.chunks.size(), cluster.wait_for_nodes(n_nodes, Millis(600000)));
-    Recovery recovery(cluster, manifest);
+    Recovery recovery(cluster, manifest, http && args.text("rebalance", "on") != "off");
     recovery.start(plan);
 
-    if (http) return serve_http(args, gen, manifest, tok, recovery);
+    if (http) return serve_http(args, gen, manifest, tok, cluster, recovery);
     run_prompts(prompts, std::cout, tok, gen,
                 [&](const auto & refs, const auto & tokens) { return recovery.step(refs, tokens); },
                 [&](int32_t seq) { recovery.end_seq(seq); });
@@ -89,7 +91,7 @@ int main(int argc, char ** argv) {
         if (level == GGML_LOG_LEVEL_ERROR) std::fputs(text, stderr);
     }, nullptr);
     try {
-        serve(Args(argc, argv, {"listen", "shards", "nodes", "prompts", "http", "queue", "debug", "max-tokens", "ctx", "seqs", "piece"}));
+        serve(Args(argc, argv, {"listen", "shards", "nodes", "prompts", "http", "queue", "debug", "rebalance", "max-tokens", "ctx", "seqs", "piece"}));
         return 0;
     } catch (const std::invalid_argument & e) {
         std::fprintf(stderr, "%s\n%s", e.what(), kUsage);

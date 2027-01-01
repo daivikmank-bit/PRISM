@@ -34,6 +34,10 @@ public:
         not_full_.notify_one();
         return true;
     }
+    size_t size() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return items_.size();
+    }
     void close() {
         std::lock_guard<std::mutex> lock(mu_);
         closed_ = true;
@@ -43,7 +47,7 @@ public:
 
 private:
     const size_t            capacity_;
-    std::mutex              mu_;
+    mutable std::mutex      mu_;
     std::condition_variable not_full_, not_empty_;
     std::deque<T>           items_;
     bool                    closed_ = false;

@@ -8,8 +8,10 @@ answers going when a laptop is switched off mid-sentence. The design is in
 and serves several users at once over HTTP. Each answer has the same tokens and
 logits as that prompt alone on the unsplit model. When a worker dies in the
 middle of an answer, its chunks are rebuilt on the others and the answer goes on,
-still exact (plan week 9). If the coordinator dies, everything stops. So far this
-has only run on one machine, never on separate laptops.
+still exact, and a dashboard shows it happening (plan week 10). If the
+coordinator dies, everything stops. So far this has only run on one machine,
+never on separate laptops. To pick up the work, start with
+[CONTINUE.md](CONTINUE.md).
 
 ## Build and test
 
@@ -63,7 +65,9 @@ build/prism_worker --id laptop1 --coord 192.168.1.10:7000 --listen 192.168.1.11:
 If a worker is lost, the coordinator moves its chunks to workers with enough
 memory, by default 70% of the RAM; change that with `--memory MB`. If nothing
 fits, answers pause until a worker joins. A repaired worker can simply be started
-again: it waits as a spare for the next failure.
+again: it waits as a spare for the next failure, or gets chunks back once no
+answer has been running for two seconds. Turn the latter off with
+`--rebalance off`. A question asked during such a move waits until it is done.
 
 Workers keep running and join the next coordinator by themselves. A worker is
 refused if its shard files or its build (llama.cpp commit, flags, compiler
@@ -82,12 +86,24 @@ that, clients get status 429. A request is limited to `--ctx` tokens (2048),
 prompt included. Options that are not supported, such as `stop` and `tools`, are
 refused with status 400 rather than ignored.
 
-To try recovery by hand, start the coordinator with `--debug on`, which lets
-anyone who can reach the API move chunks. This takes chunks 2 and 3 away from
-their worker, rebuilds them on `laptop1`, and reports how long each part took:
+Open `http://127.0.0.1:8080/` for a dashboard that shows which worker runs which
+chunk, the speed, and how long each recovery took. Its data is at `/metrics`.
+
+To try recovery by hand, start the coordinator with
+`--debug on --rebalance off`, which lets anyone who can reach the API move
+chunks. This takes chunks 2 and 3 away from their worker, rebuilds them on
+`laptop1`, and reports how long each part took:
 
 ```sh
 curl http://127.0.0.1:8080/debug/move -d '{"chunks": {"2": "laptop1", "3": "laptop1"}}'
+```
+
+`bench/fault_run.py` kills random workers while several users are being answered,
+restores each one, and checks that every answer arrives and is exact. This runs a
+whole cluster on one machine; `--help` explains how to use it on laptops:
+
+```sh
+python bench/fault_run.py --shards shards/ --model qwen2.5-14b-instruct-q4_k_m.gguf --kills 50
 ```
 
 To check the answers against the unsplit model on one machine, let the

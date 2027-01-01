@@ -43,6 +43,13 @@ struct Interrupted : std::runtime_error {
     Interrupted() : std::runtime_error("interrupted") {}
 };
 
+// For display only.
+struct NodeStatus {
+    NodeInfo  info;
+    bool      alive = false;
+    Heartbeat last;
+};
+
 class Cluster {
 public:
     // `chunk_hashes` comes from the manifest; workers with other files are refused.
@@ -55,6 +62,8 @@ public:
     std::vector<Assignment> wait_for_nodes(size_t count, Millis timeout);
     // Every node that is connected now, whether it has the plan or not.
     std::vector<NodeInfo> nodes() const;
+    // Every node that ever joined. Any thread.
+    std::vector<NodeStatus> status() const;
     // The nodes that died since the last call. One of them may be back already,
     // but then it has lost everything it held.
     std::set<std::string> take_lost();
@@ -105,6 +114,7 @@ private:
     void read_loop(std::shared_ptr<Peer> peer);
 
     // Handles joins and deaths. True if `out` holds another message from a node.
+    bool        beat(const Message & msg);
     bool        next(Message & out, std::string & from, Millis timeout);
     void        admit(const std::shared_ptr<Peer> & peer, const Message & msg);
     std::string refusal(const Hello & hello) const;
@@ -130,6 +140,9 @@ private:
     std::chrono::steady_clock::time_point suspicion_ends_;
     uint64_t                       epoch_    = 0;
     uint64_t                       batch_id_ = 0;
+
+    mutable std::mutex                status_mu_;
+    std::map<std::string, NodeStatus> status_;
 
     std::atomic<bool>        stop_{false};
     std::mutex               threads_mu_;

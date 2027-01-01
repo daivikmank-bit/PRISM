@@ -7,6 +7,13 @@
 
 namespace prism {
 
+using Clock = std::chrono::steady_clock;
+
+static const std::chrono::milliseconds kQuiet(2000);  // without answers for this long before chunks are spread again
+static const size_t                    kLatest = 20;  // recoveries kept for display
+
+static double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
 template <typename F>
 auto Recovery::guarded(F && f) {
     try {
@@ -36,9 +43,15 @@ void Recovery::start(const Plan & plan) {
                                      + std::to_string(n.memory_bytes >> 20) + ": add nodes, or lower --seqs or --ctx");
         }
     }
+    {
+        std::lock_guard<std::mutex> lock(status_mu_);
+        status_.needs = needs_;
+    }
     guarded([&] {
         try {
-            recover(owners);  // nothing is valid and nothing is committed: this loads every chunk
+            const auto     t0     = Clock::now();
+            RecoveryReport report = recover(owners);  // nothing is valid and nothing is committed: this loads every chunk
+            record(report, "start", t0);
         } catch (const NodeLost &) {
             heal();
         }
@@ -47,6 +60,7 @@ void Recovery::start(const Plan & plan) {
 
 TopRows Recovery::step(const std::vector<TokenRef> & refs, const std::vector<int32_t> & tokens) {
     return guarded([&] {
+        last_work_ = Clock::now();
         for (;;) {
             // Both handlers roll this batch back; then it runs again.
             try {
@@ -79,15 +93,50 @@ void Recovery::idle() {
         if (pending_) run_moves();
         try {
             cluster_.idle();
+            if (balance_ && Clock::now() - last_work_ > kQuiet) balance();
         } catch (const NodeLost &) {
             heal();
         }
     });
 }
 
+void Recovery::balance() {
+    std::vector<std::string> owners;
+    for (const auto & c : chunks_) owners.push_back(c.node);
+    owners = balance_chunks(owners, cluster_.nodes(), needs_);
+    if (owners.empty()) return;
+    log_line("no answers are running: spreading the chunks evenly");
+    const auto     t0     = Clock::now();
+    RecoveryReport report = recover(owners);
+    record(report, "balanced", t0);
+}
+
+void Recovery::publish(const std::string & state) {
+    std::lock_guard<std::mutex> lock(status_mu_);
+    status_.state  = state;
+    status_.epoch  = cluster_.epoch();
+    status_.chunks = chunks_;
+}
+
+void Recovery::record(RecoveryReport & report, const std::string & cause, Clock::time_point began) {
+    report.cause    = cause;
+    report.total_ms = ms_since(began);
+    report.ended    = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lock(status_mu_);
+    if (cause != "start") ++status_.recoveries;
+    status_.latest.push_back(report);
+    if (status_.latest.size() > kLatest) status_.latest.pop_front();
+}
+
+Recovery::Status Recovery::status() const {
+    std::lock_guard<std::mutex> lock(status_mu_);
+    return status_;
+}
+
 void Recovery::heal() {
-    const auto t0      = std::chrono::steady_clock::now();
-    bool       waiting = false;
+    const auto            t0      = Clock::now();
+    bool                  waiting = false;
+    std::set<std::string> all_lost;
     for (;;) {
         try {
             const auto lost  = cluster_.take_lost();
@@ -95,18 +144,22 @@ void Recovery::heal() {
             for (auto & c : chunks_) {
                 if (lost.count(c.node)) c = ChunkState{};
             }
+            all_lost.insert(lost.begin(), lost.end());
+            publish(waiting ? "waiting" : "recovering");
             std::vector<std::string> owners;
             for (const auto & c : chunks_) owners.push_back(c.node);
             owners = place_chunks(owners, nodes, needs_);
             if (owners.empty()) {
                 if (!waiting) log_line("the model does not fit on the remaining nodes: answers wait until another node joins");
                 waiting = true;
+                publish("waiting");
                 cluster_.idle(Millis(50));
                 continue;
             }
-            recover(owners);
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            log_line("recovered in " + std::to_string(int(ms)) + " ms");
+            RecoveryReport report = recover(owners);
+            report.lost.assign(all_lost.begin(), all_lost.end());
+            record(report, "lost", t0);
+            log_line("recovered in " + std::to_string(int(report.total_ms)) + " ms");
             return;
         } catch (const NodeLost & e) {
             log_line("starting the recovery again: " + std::string(e.what()));
@@ -158,7 +211,9 @@ void Recovery::run_moves() {
         RecoveryReport     report;
         std::exception_ptr error;
         try {
+            const auto t0 = Clock::now();
             report = recover(owners);  // also for an unknown node: a step may have been interrupted
+            record(report, "moved", t0);
             if (!unknown.empty()) error = std::make_exception_ptr(std::invalid_argument("there is no node called " + unknown));
         } catch (const NodeLost &) {
             error = std::current_exception();
@@ -245,12 +300,10 @@ size_t Recovery::replay() {
 }
 
 RecoveryReport Recovery::recover(const std::vector<std::string> & owners) {
-    using Clock    = std::chrono::steady_clock;
     auto       t   = Clock::now();
     const auto lap = [&t] {
-        const auto   now = Clock::now();
-        const double ms  = std::chrono::duration<double, std::milli>(now - t).count();
-        t = now;
+        const double ms = ms_since(t);
+        t = Clock::now();
         return ms;
     };
     RecoveryReport          report;
@@ -266,6 +319,7 @@ RecoveryReport Recovery::recover(const std::vector<std::string> & owners) {
         report.rebuilt.push_back(int(c));
         log_line("chunk " + std::to_string(c) + " -> node " + owners[c]);
     }
+    publish("recovering");
 
     // FENCE and load. Afterwards no node works on the old epoch any more.
     for (const auto & entry : cluster_.change_plan(plan_)) {
@@ -294,6 +348,7 @@ RecoveryReport Recovery::recover(const std::vector<std::string> & owners) {
     for (size_t c = 0; c < owners.size(); ++c) {
         chunks_[c] = {owners[c], true, c + 1 < owners.size() && owners[c + 1] != owners[c]};
     }
+    publish("serving");
     report.verify_ms = lap();
     log_line("epoch " + std::to_string(report.epoch) + ": rebuilt " + std::to_string(report.rebuilt.size()) + " chunks, rolled back "
              + std::to_string(report.rolled_back) + " rows, replayed " + std::to_string(report.replayed) + "; load "

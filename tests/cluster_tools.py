@@ -78,11 +78,11 @@ def workers(bin_dir: Path, shards: str, address: str, n: int, *extra):
 
 
 class Api:
-    def __init__(self, address: str):
-        self.address = address
+    def __init__(self, address: str, timeout: float = 300):
+        self.address, self.timeout = address, timeout
 
     def open(self, method: str, path: str, body=None):
-        c = http.client.HTTPConnection(self.address, timeout=300)
+        c = http.client.HTTPConnection(self.address, timeout=self.timeout)
         c.request(method, path, body if body is None or isinstance(body, str) else json.dumps(body), {"Content-Type": "application/json"})
         return c, c.getresponse()
 

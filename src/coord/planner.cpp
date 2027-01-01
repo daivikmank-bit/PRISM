@@ -99,4 +99,29 @@ std::vector<std::string> place_chunks(std::vector<std::string> owners, const std
     return owners;
 }
 
+std::vector<std::string> balance_chunks(const std::vector<std::string> & owners, const std::vector<NodeInfo> & nodes,
+                                        const std::vector<ChunkNeed> & needs) {
+    std::vector<Assignment> use;
+    for (const auto & n : nodes) {
+        if (use.size() < owners.size()) use.push_back({n.node, n.address, true});
+    }
+    if (use.empty()) return {};
+    // The most chunks on one node, and how often an answer changes nodes on its way.
+    const auto cost = [](const std::vector<std::string> & layout) {
+        size_t most = 0, hops = 0;
+        for (size_t c = 0; c < layout.size(); ++c) {
+            most = std::max(most, size_t(std::count(layout.begin(), layout.end(), layout[c])));
+            hops += c > 0 && layout[c] != layout[c - 1];
+        }
+        return std::make_pair(most, hops);
+    };
+    std::vector<std::string> even;
+    for (const auto & a : spread_evenly(owners.size(), use)) even.push_back(a.node);
+    if (cost(even) >= cost(owners)) return {};
+    for (const auto & n : nodes) {
+        if (memory_used(n.node, even, needs) > n.memory_bytes) return {};
+    }
+    return even;
+}
+
 }  // namespace prism

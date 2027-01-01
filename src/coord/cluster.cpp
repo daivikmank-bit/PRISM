@@ -41,6 +41,22 @@ void Cluster::accept_loop() {
     }
 }
 
+// False if the message is no heartbeat of a live node.
+bool Cluster::beat(const Message & msg) {
+    if (msg.type() != MsgType::HEARTBEAT) return false;
+    Heartbeat h;
+    try {
+        h = parse_heartbeat(msg.text());
+    } catch (const std::runtime_error & e) {
+        log_line(e.what());
+        return false;
+    }
+    if (!members_.heartbeat(h.node, Clock::now())) return false;
+    std::lock_guard<std::mutex> lock(status_mu_);
+    status_[h.node].last = h;
+    return true;
+}
+
 void Cluster::read_loop(std::shared_ptr<Peer> peer) {
     Message    msg;
     IoStatus   status   = IoStatus::TIMEOUT;
@@ -52,7 +68,7 @@ void Cluster::read_loop(std::shared_ptr<Peer> peer) {
         // A refused heartbeat closes the connection. That is how a node that was
         // frozen for too long learns that it has to join again.
         while (!stop_) {
-            if (status == IoStatus::OK && (msg.type() != MsgType::HEARTBEAT || !members_.heartbeat(msg.text(), Clock::now()))) return;
+            if (status == IoStatus::OK && !beat(msg)) return;
             if (status != IoStatus::OK && status != IoStatus::TIMEOUT) return;
             status = peer->conn.recv(msg, kPoll);
         }
@@ -100,6 +116,10 @@ void Cluster::admit(const std::shared_ptr<Peer> & peer, const Message & msg) {
     members_.join(id, Clock::now());
     nodes_[id] = Node{peer, hello};
     if (build_.empty()) build_ = hello.build;
+    {
+        std::lock_guard<std::mutex> lock(status_mu_);
+        status_[id] = {{id, hello.address, hello.memory_bytes}, true, {}};
+    }
     log_line("node " + id + " joined from " + hello.address + ", " + std::to_string(hello.memory_bytes >> 20) + " of "
              + std::to_string(hello.ram_bytes >> 20) + " MB RAM for chunks");
     if (peer->conn.send(make_control(MsgType::ACK, 0), cfg_.send_timeout) != IoStatus::OK) {
@@ -114,6 +134,10 @@ void Cluster::remove(const std::string & id, const std::string & how) {
     if (it == nodes_.end()) return;
     it->second.peer->drop = true;
     nodes_.erase(it);
+    {
+        std::lock_guard<std::mutex> lock(status_mu_);
+        status_[id].alive = false;
+    }
     log_line("lost node " + id + ": " + how);
     if (in_plan_.count(id)) lost_[id] = how;
 }
@@ -135,6 +159,13 @@ std::set<std::string> Cluster::take_lost() {
 std::vector<NodeInfo> Cluster::nodes() const {
     std::vector<NodeInfo> out;
     for (const auto & [id, node] : nodes_) out.push_back({id, node.hello.address, node.hello.memory_bytes});
+    return out;
+}
+
+std::vector<NodeStatus> Cluster::status() const {
+    std::lock_guard<std::mutex> lock(status_mu_);
+    std::vector<NodeStatus>     out;
+    for (const auto & entry : status_) out.push_back(entry.second);
     return out;
 }
 

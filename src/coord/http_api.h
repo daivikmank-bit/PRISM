@@ -2,6 +2,7 @@
 //
 //   POST /v1/chat/completions, POST /v1/completions   with or without "stream"
 //   GET  /v1/models, GET /health
+//   GET  / and GET /metrics   the dashboard and its data
 //   POST /debug/move   only after allow_moves()
 //
 // No passwords and no encryption: use it only on a network you trust.
@@ -32,6 +33,9 @@ public:
     // Lets anyone who can reach the API move chunks between nodes while answers
     // are running: {"chunks": {"2": "laptop1"}}. Call it before start().
     void allow_moves(std::function<RecoveryReport(const std::map<uint16_t, std::string> &)> move);
+
+    // `metrics` returns JSON and is called from any thread. Call it before start().
+    void serve_dashboard(std::function<std::string()> metrics);
 
     // Starts serving and returns the port. Port 0 picks a free one.
     uint16_t start(const std::string & host, uint16_t port);

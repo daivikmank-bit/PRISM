@@ -50,7 +50,7 @@ struct FakeWorker {
 static std::thread heartbeats(uint16_t port, const std::string & node, std::atomic<bool> & stop) {
     return std::thread([port, node, &stop] {
         Connection conn(connect_to("127.0.0.1", port, kWait));
-        while (!stop && conn.send(make_control(MsgType::HEARTBEAT, 0, node), kWait) == IoStatus::OK) std::this_thread::sleep_for(Millis(50));
+        while (!stop && conn.send(make_control(MsgType::HEARTBEAT, 0, to_json(Heartbeat{node, 1, 2})), kWait) == IoStatus::OK) std::this_thread::sleep_for(Millis(50));
     });
 }
 
@@ -69,6 +69,8 @@ static void json_bodies() {
     CHECK(q.n_seq == p.n_seq && q.top_k == p.top_k && q.chunks.size() == 2 && q.chunks[1].node == "b" && q.chunks[1].address == "h:2");
     CHECK(parse_ack(to_json(Ack{{{2, {-1, 5}, {}}}})).chunks[0].last_pos == (std::vector<int32_t>{-1, 5}));
     CHECK(parse_seq_end(seq_end_json(3)) == 3);
+    const Heartbeat beat = parse_heartbeat(to_json(Heartbeat{"a", 5, 6}));
+    CHECK(beat.node == "a" && beat.rss_bytes == 5 && beat.queue == 6);
 
     CHECK(parse_trim(trim_json({4, -1})) == (std::vector<int32_t>{4, -1}));
     const ReplayRequest r = parse_replay(to_json(ReplayRequest{5, {{1, 0, 128}, {2, 7, 1}}}));
@@ -76,6 +78,7 @@ static void json_bodies() {
 
     for (const char * bad : {"", "{", "[]", "{}", "null", "{\"node\":1}"}) {
         CHECK(throws([&] { parse_hello(bad); }) && throws([&] { parse_plan(bad); }));
+        CHECK(throws([&] { parse_heartbeat(bad); }));
         CHECK(throws([&] { parse_ack(bad); }) && throws([&] { parse_seq_end(bad); }));
         CHECK(throws([&] { parse_trim(bad); }) && throws([&] { parse_replay(bad); }));
     }
@@ -133,6 +136,28 @@ static void where_lost_chunks_go() {
     CHECK(placed("AABB..DD", {n("A", 5), n("B", 32), n("D", 32)}) == "AABBBDDD");         // A was over its limit before
     CHECK(placed("..", {n("A", 11), n("B", 10)}) == "AB" && placed("..", {n("A", 10), n("B", 11)}) == "BA");  // the log decides
     CHECK(placed("........", {n("A", 1000)}) == "AAAAAAAA" && placed("....", {}).empty());
+}
+
+static std::string balanced(const std::string & owners, const std::string & nodes, uint64_t memory) {
+    std::vector<std::string> in;
+    for (const char c : owners) in.push_back(std::string(1, c));
+    std::vector<NodeInfo> infos;
+    for (const char c : nodes) infos.push_back({std::string(1, c), "", memory});
+    std::string out;
+    for (const auto & o : balance_chunks(in, infos, std::vector<ChunkNeed>(in.size(), {10, 1}))) out += o;
+    return out;
+}
+
+static void when_to_balance() {
+    CHECK(balanced("AABBDDDD", "ABCD", 100) == "AABBCCDD");     // C is back
+    CHECK(balanced("AABBCCDD", "ABCD", 100).empty());           // as good as it gets
+    CHECK(balanced("CCAABBDD", "ABCD", 100).empty());           // the order of the nodes does not matter
+    CHECK(balanced("ABABCCDD", "ABCD", 100) == "AABBCCDD");     // even, but with needless hops
+    CHECK(balanced("AABBBCCC", "ABC", 100).empty());
+    CHECK(balanced("AABBC", "ABCD", 100).empty());              // a fourth node would only add a hop
+    CHECK(balanced("AB", "ABC", 100).empty() && balanced("AA", "ABC", 100) == "AB");
+    CHECK(balanced("AABBDDDD", "ABCD", 20).empty() && balanced("AABBDDDD", "ABCD", 21) == "AABBCCDD");  // must fit
+    CHECK(balanced("AA", "", 100).empty());
 }
 
 static void planner() {
@@ -316,6 +341,7 @@ static void several_deaths_and_a_late_join() {
 
 int main() {
     json_bodies();
+    when_to_balance();
     planner();
     what_to_rebuild();
     where_lost_chunks_go();

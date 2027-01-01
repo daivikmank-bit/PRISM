@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<!-- Shows GET /metrics once a second. One file without libraries: CMake compiles it into the coordinator. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRISM</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666; --grid: #e7e7e7; --axis: #c2c2c2; --ring: rgba(11,11,11,.10);
+  --n0: #257de0; --n1: #f47230; --n2: #00b894; --n3: #f2a600;
+  --load: #ee7fac; --check: #008a17; --replay: #6a4ce2;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747; --ring: rgba(255,255,255,.10);
+    --n0: #338ced; --n1: #e76624; --n2: #00a888; --n3: #d28e05;
+    --load: #e24d8b; --check: #0aac23; --replay: #9887ef;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 24px; display: grid; gap: 16px; }
+main.stale > :not(header) { opacity: .5; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 14px; font-weight: 600; margin: 0; }
+.sub { color: var(--ink2); }
+.card { background: var(--surface); border: 1px solid var(--ring); border-radius: 8px; padding: 16px; min-width: 0; }
+.status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.status svg { width: 14px; height: 14px; flex: none; }
+#state { font-weight: 600; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
+.tile b { display: block; font-size: 28px; font-weight: 600; line-height: 1.25; }
+.tile.hero b { font-size: 48px; line-height: 1.1; }
+#pipe { display: flex; gap: 2px; margin-top: 12px; }
+.chunk { flex: 1; min-width: 0; text-align: center; }
+.chunk i { display: block; font-style: normal; font-weight: 600; height: 28px; line-height: 28px; border-radius: 4px; color: #ffffff; }
+.chunk.n3 i { color: #0b0b0b; }
+.chunk.wait i { background: none !important; color: var(--ink2); box-shadow: inset 0 0 0 1.5px var(--axis); }
+.chunk span { display: block; margin-top: 4px; font-size: 12px; color: var(--ink2); overflow-wrap: anywhere; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; margin-top: 8px; }
+th, td { text-align: left; padding: 6px 16px 6px 0; border-bottom: 1px solid var(--grid); font-weight: 400; white-space: nowrap; }
+th { color: var(--ink2); font-size: 12px; }
+tr:last-child td { border-bottom: 0; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+.meter { display: inline-block; width: 90px; height: 8px; border-radius: 4px; background: var(--grid); margin-right: 8px; overflow: hidden; vertical-align: middle; }
+.meter i { display: block; height: 100%; border-radius: 4px; background: var(--ink2); }
+.head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0; font-size: 12px; color: var(--ink2); }
+button { font: inherit; font-size: 12px; color: var(--ink); background: none; border: 1px solid var(--axis); border-radius: 6px; padding: 2px 10px; cursor: pointer; }
+#chart { display: block; width: 100%; height: 200px; margin-top: 8px; }
+#chart text { fill: var(--ink2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.bar { display: grid; grid-template-columns: 210px 1fr 64px; align-items: center; gap: 12px; padding: 3px 0; }
+.bar .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar .parts { display: flex; gap: 2px; height: 16px; }
+.bar .parts i { height: 100%; }
+.bar .parts i:last-child { border-radius: 0 4px 4px 0; }
+.bar:hover .parts, .bar:focus .parts { filter: brightness(1.1); }
+#tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 8px 10px; font-size: 12px; max-width: 320px; }
+#tip div { display: flex; align-items: center; gap: 8px; color: var(--ink2); }
+#tip div b { color: var(--ink); }
+#tip .line { width: 12px; height: 2px; }
+[hidden] { display: none !important; }
+@media (max-width: 640px) { main { padding: 12px; } .bar { grid-template-columns: 110px 1fr 56px; } }
+</style>
+</head>
+<body>
+<main id="main">
+  <header>
+    <h1>PRISM</h1><span class="status" id="state" role="status"></span>
+    <span class="sub" id="about"></span>
+  </header>
+  <section class="tiles" id="tiles"></section>
+  <section class="card">
+    <h2>Model chunks, in the order an answer passes through them</h2>
+    <div id="pipe"></div>
+  </section>
+  <section class="card">
+    <h2>Workers</h2>
+    <div class="scroll"><table id="nodes"></table></div>
+  </section>
+  <section class="card">
+    <div class="head"><h2>Answer tokens per second, last 2 minutes</h2><button id="chart-view">Show table</button></div>
+    <svg id="chart" tabindex="0" role="img" aria-label="Answer tokens per second over the last 2 minutes"></svg>
+    <div id="chart-table" class="scroll" hidden><table></table></div>
+  </section>
+  <section class="card">
+    <div class="head"><h2>Latest recoveries, newest first</h2><button id="rec-view">Show table</button></div>
+    <div id="recoveries"></div>
+    <div id="rec-table" class="scroll" hidden><table></table></div>
+  </section>
+</main>
+<div id="tip" hidden></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+// Names come from the network, so they only ever go in as text.
+function el(tag, props = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k in e && k !== "style" ? e[k] = v : e.setAttribute(k, v);
+  e.append(...children);
+  return e;
+}
+function svg(tag, props, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(props)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+const num = (v, digits = 0) => v.toLocaleString("en-US", {minimumFractionDigits: digits, maximumFractionDigits: digits});
+const gb = bytes => bytes < 1e8 ? num(bytes / 1e6) + " MB" : num(bytes / 1e9, 1) + " GB";
+const secs = ms => ms < 1000 ? num(ms) + " ms" : num(ms / 1000, 1) + " s";
+const clock = t => new Date(t * 1000).toLocaleTimeString("en-GB");
+
+const ICON = {
+  good: ["--good", "M7 1a6 6 0 1 0 0 12A6 6 0 0 0 7 1Zm-1 8.8L3.4 7.2l1-1L6 7.8l3.6-3.6 1 1Z"],
+  warning: ["--warning", "M7 1 .5 13h13Zm-.8 4.2h1.6v4H6.2Zm0 4.9h1.6v1.5H6.2Z"],
+  critical: ["--critical", "M7 1a6 6 0 1 0 0 12A6 6 0 0 0 7 1Zm3 8-1 1-2-2-2 2-1-1 2-2-2-2 1-1 2 2 2-2 1 1-2 2Z"],
+  idle: ["--ink2", "M7 1a6 6 0 1 0 0 12A6 6 0 0 0 7 1Zm0 1.6a4.4 4.4 0 1 1 0 8.8 4.4 4.4 0 0 1 0-8.8Z"],
+};
+function status(kind, label) {
+  const s = svg("svg", {viewBox: "0 0 14 14", "aria-hidden": "true"});
+  s.append(svg("path", {d: ICON[kind][1], style: `fill:var(${ICON[kind][0]});fill-rule:evenodd`}));
+  return [s, label];
+}
+
+// A worker keeps its colour for as long as the page is open. Only four colours
+// can be told apart safely next to each other, so any others are grey.
+const slots = new Map();
+function slot(id) {
+  if (!slots.has(id)) slots.set(id, slots.size);
+  return slots.get(id);
+}
+const colour = id => slot(id) < 4 ? `var(--n${slot(id)})` : "var(--ink2)";
+const key = c => el("span", {className: "key", style: `background:${c}`});
+const row = (tag, cells) => el("tr", {}, ...cells.map(([content, right]) => el(tag, {className: right ? "num" : ""}, ...[content].flat())));
+
+const PARTS = [
+  ["Waiting or starting over", "--axis", r => Math.max(0, r.total_ms - r.load_ms - r.rollback_ms - r.replay_ms - r.verify_ms)],
+  ["Loading chunks", "--load", r => r.load_ms],
+  ["Rolling back and checking", "--check", r => r.rollback_ms + r.verify_ms],
+  ["Replaying", "--replay", r => r.replay_ms],
+];
+const CAUSE = {moved: "Chunks moved by hand", balanced: "Chunks spread evenly"};
+const title = r => r.cause === "lost" ? "Lost " + r.lost.join(", ") : CAUSE[r.cause] || r.cause;
+
+const WINDOW = 120;      // seconds
+const samples = [];      // {t, out, rate}
+let last = null;
+
+function tile(label, value, note, hero) {
+  return el("div", {className: "card tile" + (hero ? " hero" : "")}, el("span", {className: "sub"}, label), el("b", {}, value), el("span", {className: "sub"}, note));
+}
+
+function render(m) {
+  const state = {serving: ["good", "Serving"], recovering: ["warning", "Recovering"], waiting: ["critical", "Waiting for a worker: the model does not fit on the others"]}[m.state];
+  $("state").replaceChildren(...status(...state));
+  $("about").textContent = `${m.model} · plan ${m.epoch}`;
+
+  const now = samples[samples.length - 1];
+  $("tiles").replaceChildren(
+    tile("Answer tokens per second", now.rate === null ? "–" : num(now.rate, 1), "average of the last 5 seconds", true),
+    tile("Answers running", `${m.requests.active} of ${m.requests.limit}`, `${m.requests.queued} waiting in line`),
+    tile("Answers completed", num(m.requests.done), `${num(m.requests.cancelled)} cancelled, ${num(m.requests.refused)} refused`),
+    tile("Recoveries", num(m.recoveries), "since the start"));
+
+  m.nodes.forEach(n => slot(n.id));
+  $("pipe").replaceChildren(...m.chunks.map((c, i) => {
+    const ready = c.node && c.ready;
+    return el("div", {className: "chunk" + (ready ? "" : " wait") + (c.node && slot(c.node) === 3 ? " n3" : "")},
+      el("i", {style: c.node ? `background:${colour(c.node)}` : ""}, String(i)), el("span", {}, c.node ? c.node + (ready ? "" : ", rebuilding") : "no worker"));
+  }));
+
+  $("nodes").replaceChildren(
+    row("th", [["Worker"], ["State"], ["Chunks"], ["Memory for chunks"], ["Process memory", 1], ["Messages waiting", 1], ["Address"]]),
+    ...m.nodes.map(n => {
+      const mine = m.chunks.flatMap((c, i) => c.node === n.id ? [i] : []);
+      const meter = el("span", {className: "meter"}, el("i", {style: `width:${Math.min(100, 100 * n.memory_used / n.memory_limit)}%`}));
+      return row("td", [
+        [[key(colour(n.id)), n.id]],
+        [el("span", {className: "status"}, ...(!n.alive ? status("critical", "Lost") : mine.length ? status("good", "Working") : status("idle", "Spare")))],
+        [n.alive && mine.length ? mine.join(", ") : "–"],
+        [n.alive ? [meter, `${gb(n.memory_used)} of ${gb(n.memory_limit)}`] : "–"],
+        [n.alive && n.rss ? gb(n.rss) : "–", 1],
+        [n.alive ? num(n.queue) : "–", 1],
+        [n.address]]);
+    }));
+  renderRecoveries(m);
+  renderChart(m);
+}
+
+function renderRecoveries(m) {
+  const all = m.latest.filter(r => r.cause !== "start").reverse();
+  const shown = all.slice(0, 10), longest = Math.max(1, ...shown.map(r => r.total_ms));
+  const box = $("recoveries");
+  const at = [...box.querySelectorAll(".bar")].indexOf(document.activeElement);
+  if (!all.length) {
+    box.replaceChildren(el("p", {className: "sub"}, "None yet. Stop a worker to see one."));
+  } else {
+    box.replaceChildren(
+      el("div", {className: "legend"}, ...PARTS.map(p => el("span", {}, key(`var(${p[1]})`), p[0]))),
+      ...shown.map(r => {
+        const parts = PARTS.map(p => [p[0], `var(${p[1]})`, p[2](r)]);
+        const bar = el("div", {className: "bar", tabIndex: 0},
+          el("span", {className: "name"}, el("span", {className: "sub"}, clock(r.ended) + " "), title(r)),
+          el("span", {className: "parts"}, ...parts.filter(p => p[2] / longest > 0.002)
+            .map(p => el("i", {style: `background:${p[1]};width:${100 * p[2] / longest}%`}))),
+          el("span", {className: "num"}, secs(r.total_ms)));
+        const lines = [[null, secs(r.total_ms), "in total"], ...parts.map(p => [p[1], secs(p[2]), p[0]]),
+                       [null, `chunks ${r.rebuilt.join(", ") || "none"}`, "rebuilt"], [null, num(r.replayed), "rows replayed"]];
+        bar.onpointermove = e => tip(e.clientX, e.clientY, title(r), lines);
+        bar.onfocus = () => { const b = bar.getBoundingClientRect(); tip(b.left + 210, b.bottom, title(r), lines); };
+        bar.onpointerleave = bar.onblur = hideTip;
+        return bar;
+      }));
+    if (at >= 0) box.querySelectorAll(".bar")[at]?.focus();
+  }
+  $("rec-table").firstChild.replaceChildren(
+    row("th", [["Time"], ["What happened"], ["Chunks rebuilt"], ["Rows rolled back", 1], ["Rows replayed", 1], ...PARTS.map(p => [p[0], 1]), ["Total", 1]]),
+    ...all.map(r => row("td", [[clock(r.ended)], [title(r)], [r.rebuilt.join(", ") || "–"], [num(r.rolled_back), 1], [num(r.replayed), 1],
+                               ...PARTS.map(p => [secs(p[2](r)), 1]), [secs(r.total_ms), 1]])));
+}
+
+let chart = null;  // how the last drawing maps time to x
+function renderChart(m) {
+  const box = $("chart"), w = box.clientWidth, h = 200, left = 36, right = 48, top = 10, bottom = 24;
+  const end = m.time, points = samples.filter(s => s.rate !== null);
+  const most = Math.max(1, ...points.map(p => p.rate));
+  const unit = 10 ** Math.floor(Math.log10(most / 2)), step = Math.max(1, [1, 2, 5, 10].map(k => k * unit).find(s => most / s <= 4));
+  const high = Math.ceil(most / step) * step;
+  const x = t => left + (w - left - right) * (1 - (end - t) / WINDOW), y = v => top + (h - top - bottom) * (1 - v / high);
+  box.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  box.replaceChildren();
+  for (let v = 0; v <= high + 1e-9; v += step) {
+    box.append(svg("line", {x1: left, x2: w - right, y1: y(v), y2: y(v), style: `stroke:var(${v ? "--grid" : "--axis"})`}),
+               svg("text", {x: left - 6, y: y(v) + 4, "text-anchor": "end"}, num(v)));
+  }
+  for (let ago = WINDOW; ago >= 0; ago -= w < 500 ? 60 : 30) {
+    box.append(svg("text", {x: x(end - ago), y: h - 6, "text-anchor": ago === WINDOW ? "start" : "middle"}, ago ? `${ago} s ago` : "now"));
+  }
+  const events = m.latest.filter(r => r.cause !== "start" && end - r.ended < WINDOW);
+  for (const r of events) box.append(svg("line", {x1: x(r.ended), x2: x(r.ended), y1: top, y2: h - bottom, "stroke-dasharray": "6 4", style: "stroke:var(--ink2);stroke-width:1.5"}));
+  // Only the newest one is named, and only where no other line crosses its name.
+  const named = events.length ? x(events[events.length - 1].ended) : 0;
+  if (events.length && events.slice(0, -1).every(r => named - x(r.ended) > 90)) {
+    const r = events[events.length - 1], room = named > w / 2;
+    box.append(svg("text", {x: x(r.ended) + (room ? -6 : 6), y: top + 10, "text-anchor": room ? "end" : "start"}, title(r)));
+  }
+  if (points.length) {
+    const p = points[points.length - 1];
+    box.append(svg("polyline", {points: points.map(s => `${x(s.t)},${y(s.rate)}`).join(" "), style: "fill:none;stroke:var(--n0);stroke-width:2;stroke-linejoin:round;stroke-linecap:round"}),
+               svg("circle", {cx: x(p.t), cy: y(p.rate), r: 5, style: "fill:var(--n0);stroke:var(--surface);stroke-width:2"}),
+               svg("text", {x: x(p.t) + 9, y: y(p.rate) + 4, style: "fill:var(--ink);font-weight:600"}, num(p.rate, 1)));
+  }
+  chart = {x, y, points, events, top, bottom: h - bottom};
+  if (hover !== null) crosshair();
+  $("chart-table").firstChild.replaceChildren(row("th", [["Time"], ["Tokens per second", 1], ["Recovery finished"]]),
+    ...points.slice().reverse().map(s => row("td", [[clock(s.t)], [num(s.rate, 1), 1],
+      [events.filter(r => Math.floor(s.t) === r.ended).map(title).join("; ") || "–"]])));
+}
+
+let hover = null;  // x in pixels, or null
+function crosshair() {
+  $("cross")?.remove();
+  if (!chart || !chart.points.length) return;
+  const near = chart.points.reduce((a, b) => Math.abs(chart.x(b.t) - hover) < Math.abs(chart.x(a.t) - hover) ? b : a);
+  const g = svg("g", {id: "cross"}), cx = chart.x(near.t);
+  g.append(svg("line", {x1: cx, x2: cx, y1: chart.top, y2: chart.bottom, style: "stroke:var(--axis)"}),
+           svg("circle", {cx, cy: chart.y(near.rate), r: 5, style: "fill:var(--n0);stroke:var(--surface);stroke-width:2"}));
+  $("chart").append(g);
+  const box = $("chart").getBoundingClientRect();
+  const lines = chart.events.filter(r => Math.abs(r.ended - near.t) < 2).map(r => [null, secs(r.total_ms), title(r)]);
+  tip(box.left + cx, box.top + chart.y(near.rate), clock(near.t), [["var(--n0)", num(near.rate, 1), "tokens per second"], ...lines]);
+}
+$("chart").onpointermove = e => { hover = e.clientX - $("chart").getBoundingClientRect().left; crosshair(); };
+$("chart").onfocus = () => { if (hover === null) { hover = 1e9; crosshair(); } };
+$("chart").onpointerleave = $("chart").onblur = () => { hover = null; $("cross")?.remove(); hideTip(); };
+$("chart").onkeydown = e => {
+  const by = {ArrowLeft: -1, ArrowRight: 1}[e.key];
+  if (!by || !chart || !chart.points.length) return;
+  e.preventDefault();
+  const i = chart.points.reduce((a, p, k) => Math.abs(chart.x(p.t) - hover) < Math.abs(chart.x(chart.points[a].t) - hover) ? k : a, 0);
+  hover = chart.x(chart.points[Math.min(chart.points.length - 1, Math.max(0, i + by))].t);
+  crosshair();
+};
+
+function tip(x, y, head, lines) {
+  const t = $("tip");
+  t.replaceChildren(el("b", {}, head), ...lines.map(([c, value, label]) =>
+    el("div", {}, ...(c ? [el("span", {className: "line", style: `background:${c}`})] : []), el("b", {}, value), label)));
+  t.hidden = false;
+  t.style.left = Math.max(8, Math.min(x + 14, innerWidth - t.offsetWidth - 8)) + "px";
+  t.style.top = Math.max(8, Math.min(y + 14, innerHeight - t.offsetHeight - 8)) + "px";
+}
+function hideTip() { $("tip").hidden = true; }
+
+for (const [button, picture, table] of [["chart-view", "chart", "chart-table"], ["rec-view", "recoveries", "rec-table"]]) {
+  $(button).onclick = () => {
+    const show = $(table).hidden;
+    $(table).hidden = !show;
+    $(picture).toggleAttribute("hidden", show);
+    $(button).textContent = show ? "Show chart" : "Show table";
+    if (last) renderChart(last);
+  };
+}
+onresize = () => { if (last) renderChart(last); };
+
+async function poll() {
+  try {
+    const r = await fetch("metrics", {signal: AbortSignal.timeout(3000)});
+    if (!r.ok) throw new Error(r.status);
+    const m = await r.json();
+    const out = m.tokens.out;
+    if (samples.length && out < samples[samples.length - 1].out) samples.length = 0;  // the coordinator was restarted
+    const from = samples.find(s => s.t >= m.time - 5.5);
+    samples.push({t: m.time, out, rate: from ? (out - from.out) / (m.time - from.t) : null});
+    while (samples[0].t < m.time - WINDOW) samples.shift();
+    last = m;
+    $("main").classList.remove("stale");
+    render(m);
+  } catch (e) {
+    $("main").classList.add("stale");
+    $("state").replaceChildren(...status("critical", "The coordinator does not answer"));
+    if (!(e instanceof TypeError) && e.name !== "TimeoutError") console.error(e);
+  }
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>

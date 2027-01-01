@@ -68,13 +68,18 @@ struct Stopped : std::runtime_error { using std::runtime_error::runtime_error; }
 
 class Scheduler {
 public:
-    struct Counts { size_t active, queued; };
+    struct Counts {
+        size_t   active = 0, queued = 0;
+        uint64_t done = 0, cancelled = 0, refused = 0;  // since the start; refused: the queue was full
+        uint64_t tokens_in = 0, tokens_out = 0;         // prompt tokens read, answer tokens produced
+    };
 
     Scheduler(const SchedulerConfig & cfg, Pipeline pipeline, std::function<bool(int32_t)> is_end);
 
     // Any thread. Throws std::invalid_argument, Busy or Stopped.
     std::shared_ptr<Stream> submit(Request request);
     Counts                  counts() const;
+    const SchedulerConfig & config() const { return cfg_; }
     void                    stop();
 
     // Works until stop(). If the pipeline fails, every request is told and the
@@ -104,7 +109,7 @@ private:
     mutable std::mutex               mu_;  // guards the members below; never held during a step
     std::condition_variable          work_;
     std::deque<std::unique_ptr<Job>> queue_;
-    size_t                           n_active_ = 0;
+    Counts                           counts_;
     bool                             stop_     = false;
 
     std::vector<std::unique_ptr<Job>> active_;  // in order of admission; run() only

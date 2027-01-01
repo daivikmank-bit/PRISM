@@ -266,7 +266,7 @@ A node runs several chunks, not always neighbouring ones after a recovery, so ea
 | Type | Direction | Purpose |
 |---|---|---|
 | `HELLO` | node → coordinator | Node ID, RAM, CPU flags, commit, chunk hashes. **Refuse mismatched builds.** Not checked against the epoch; it reports the newest epoch the node has seen, and the coordinator starts above all of them, because workers outlive it |
-| `HEARTBEAT` | node → coordinator | Liveness, on its own connection. Not checked against the epoch: a node declared dead is refused by name. Free memory and queue depth are still to be added for the dashboard |
+| `HEARTBEAT` | node → coordinator | Liveness, on its own connection. Not checked against the epoch: a node declared dead is refused by name. Carries the memory of the worker process and the number of waiting messages, for the dashboard |
 | `PLAN` | coordinator → node | New epoch and chunk assignment |
 | `TOKENS` | coordinator → first stage | Token IDs for one batch |
 | `ACT` | stage → stage | Activations for one batch |
@@ -295,12 +295,12 @@ PRISM/                         # * = not written yet
     worker/   stage.{h,cpp}     activation_log.{h,cpp}  worker.{h,cpp}  worker_main.cpp
     coord/    membership.{h,cpp}  planner.{h,cpp}  cluster.{h,cpp}  generate.{h,cpp}
               tokenizer.{h,cpp}   sampler.{h,cpp}  scheduler.{h,cpp}  http_api.{h,cpp}
-              recovery.{h,cpp}    coord_main.cpp
-  dashboard/*                  # plain HTML/JS polling /metrics
+              recovery.{h,cpp}    metrics.{h,cpp}  coord_main.cpp
+  dashboard/  index.html       # plain HTML/JS polling /metrics; compiled into the coordinator
   tests/      test_protocol  test_network  test_cluster  test_scheduler  test_parity
               test_end_to_end.py  test_http.py  test_recovery.py
-              test_failover.py
-  bench/      prompts.jsonl  run.py*  results/*
+              test_failover.py  tiny_prompts.jsonl (for bench/fault_run.py)
+  bench/      prompts.jsonl  fault_run.py  run.py*  results/
 ```
 
 Core interface:
@@ -322,7 +322,7 @@ public:
 
 Each week ends with a gate. If a gate fails, fix it before moving on.
 
-**Progress, 1 Jan 2027:** the code for weeks 1 to 4, 6, 8 and 9 is written, and those gates pass on one machine. Week 4: two worker processes on loopback TCP gave the same tokens and logits as the unsplit Qwen2.5-1.5B (Q4_K_M, 8 chunks) on the 20 prompts in `bench/prompts.jsonl`. Week 6: 4 and 8 simultaneous HTTP users each got exactly the tokens and logits of their prompt alone. Batching did not raise the total speed there (25.0 tokens/s with 1 user, 24.0 with 8), so more throughput has to come from week 7, and that can only be measured on separate laptops. The week 3 split gate passes on the same model in one process. Week 8: with 4 workers and 8 users, 61 rebuilds requested in the middle of answers (58 with unfinished work to roll back) left every token and logit unchanged. The activation log took 15.5 to 17.9 MB where the formula says 15.8. Week 9: worker processes were killed or frozen 35 times while 8 users were answered by the 1.5B model, and 51 times on the tiny one, often two at once or one during the repair of another. All answers stayed identical. With one user and 1,024 tokens of context, the pause was 4.2 s after a kill and 5.9 s after a freeze, which takes about 2 s longer to notice. Nearly all the rest is replay. **Recovery speed is now the main worry**, see section 12. Chunks are never moved back when a node returns, so after several failures a few nodes do all the work (rebalancing, week 11). Still open: week 5 (14B, 4 nodes) and **real laptops**. Nothing has crossed a real network yet, so repeat the week 4 gate on two laptops before week 5. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
+**Progress, 1 Jan 2027:** the code for weeks 1 to 4, 6 and 8 to 10 is written, and those gates pass on one machine. Week 4: two worker processes on loopback TCP gave the same tokens and logits as the unsplit Qwen2.5-1.5B (Q4_K_M, 8 chunks) on the 20 prompts in `bench/prompts.jsonl`. Week 6: 4 and 8 simultaneous HTTP users each got exactly the tokens and logits of their prompt alone. Batching did not raise the total speed there (25.0 tokens/s with 1 user, 24.0 with 8), so more throughput has to come from week 7, and that can only be measured on separate laptops. The week 3 split gate passes on the same model in one process. Week 8: with 4 workers and 8 users, 61 rebuilds requested in the middle of answers (58 with unfinished work to roll back) left every token and logit unchanged. The activation log took 15.5 to 17.9 MB where the formula says 15.8. Week 9: worker processes were killed or frozen 35 times while 8 users were answered by the 1.5B model, and 51 times on the tiny one, often two at once or one during the repair of another. All answers stayed identical. With one user and 1,024 tokens of context, the pause was 4.2 s after a kill and 5.9 s after a freeze, which takes about 2 s longer to notice. Nearly all the rest is replay. **Recovery speed is now the main worry**, see section 12. Week 10: `bench/fault_run.py` killed a random worker 50 times while 8 users were being answered, and restored it after each kill, with no wrong or stuck answer on either the tiny model (53 answers) or the 1.5B one (33). On the 1.5B model a recovery took 8.2 s (median; p95 18.8 s), 87% of it replay. That is with up to 3,448 rows to replay, on a busy laptop on battery, with a new kill every few seconds, so it is a correctness test and not a benchmark (`bench/results/`). One answer went 83 s without a token, across several kills in a row. When nothing has run for 2 s, chunks are spread evenly again over all nodes (0.6 s on the 1.5B model); under constant load they stay where they are. Still open: week 5 (14B, 4 nodes) and **real laptops**. Nothing has crossed a real network yet, so repeat the week 4 gate on two laptops before week 5. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
 
 | Week | Build | Gate |
 |---|---|---|

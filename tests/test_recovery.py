@@ -110,7 +110,7 @@ def main() -> None:
         file = Path(tmp) / "prompts.jsonl"
         file.write_text("".join(json.dumps(p) + "\n" for p in prompts))
         want = single(BIN, MODEL, file, max_tokens)
-        c = Coordinator(BIN, SHARDS, NODES, "--http", "127.0.0.1:0", "--debug", "on")
+        c = Coordinator(BIN, SHARDS, NODES, "--http", "127.0.0.1:0", "--debug", "on", "--rebalance", "off")
         with workers(BIN, SHARDS, c.address, NODES):
             api = Api(c.wait_for(r"serving HTTP on (\S+)"))
             timing(api, 512)

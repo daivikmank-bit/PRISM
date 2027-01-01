@@ -1,6 +1,7 @@
 #include "coord/http_api.h"
 
 #include "common/log.h"
+#include "coord/dashboard.h"
 
 #include <chrono>
 #include <cpp-httplib/httplib.h>
@@ -313,6 +314,14 @@ void HttpApi::allow_moves(std::function<RecoveryReport(const std::map<uint16_t, 
         } catch (const std::runtime_error & e) {
             send_error(res, 503, e.what(), "server_error");
         }
+    });
+}
+
+void HttpApi::serve_dashboard(std::function<std::string()> metrics) {
+    server_->Get("/", [](const httplib::Request &, httplib::Response & res) { res.set_content(kDashboard, "text/html; charset=utf-8"); });
+    server_->Get("/metrics", [metrics](const httplib::Request &, httplib::Response & res) {
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(metrics(), "application/json");
     });
 }
 

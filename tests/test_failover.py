@@ -147,11 +147,28 @@ def main() -> None:
         api = Api(c.wait_for(r"serving HTTP on (\S+)"))
         gate(c, ps, api, prompts, want, max_tokens, faults)
         api.wait_idle()
-        # Also while nobody is asking anything.
+        # Also while nobody is asking anything. All four are alive again, so the
+        # chunks must first be spread as they were at the start.
+        def layout() -> str:
+            return "".join(str(x["node"])[-1] for x in api.call("GET", "/metrics")[1]["chunks"])
+
+        def wait_for(want_layout: str) -> None:
+            end = time.time() + 30
+            while (m := api.call("GET", "/metrics")[1])["state"] != "serving" or layout() != want_layout:
+                assert time.time() < end, m
+                time.sleep(0.05)
+        wait_for("00112233")
         mark = len(c.text())
-        ps[Saboteur(c, ps, 0).busy_nodes()[0]].kill()
+        ps[0].kill()
         c.wait_for("recovered in", mark)
         assert ask(api, prompts[3], max_tokens, False) == want[3]
+        ps[0].wait()
+        ps[0] = start_worker(BIN, SHARDS, c.address, 0)
+        wait_for("00112233")
+        m = api.call("GET", "/metrics")[1]
+        assert m["latest"][-1]["cause"] == "balanced" and m["latest"][-2]["lost"] == ["node0"], m["latest"]
+        assert ask(api, prompts[3], max_tokens, False) == want[3]
+        print("a node that came back got its chunks again", flush=True)
         assert c.p.poll() is None, c.text()
         c.stop()
     print("failover: ok")

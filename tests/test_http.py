@@ -3,8 +3,8 @@
 
 Week 6 gate: many users at once over HTTP, two worker processes, and every
 answer is the same, logit for logit, as that prompt alone on the unsplit model.
-Without a prompt file it also checks the admission cap, clients that hang up and
-bad requests. Workers that die are in test_failover.py.
+It also checks bad requests and the dashboard and, without a prompt file, the
+admission cap and clients that hang up. Workers that die are in test_failover.py.
 """
 import http.client
 import json
@@ -48,6 +48,7 @@ def many_users(tmp: Path, prompts: list[dict], max_tokens: int, users: tuple[int
     c = serve(2)
     with workers(BIN, SHARDS, c.address, 2):
         api = api_of(c)
+        dashboard(api)
         for n in users:
             isolation(api, prompts, want, max_tokens, n)
         bad_requests(api)
@@ -88,6 +89,28 @@ def start_long(api: Api):
     s = api.stream("/v1/completions", LONG)
     assert "choices" in next(s)
     return s
+
+
+def dashboard(api: Api) -> None:
+    conn, r = api.open("GET", "/")
+    page = (Path(__file__).parent.parent / "dashboard" / "index.html").read_bytes()
+    assert r.status == 200 and r.getheader("Content-Type").startswith("text/html") and r.read() == page
+    conn.close()
+    before = api.call("GET", "/metrics")[1]
+    assert before["state"] == "serving" and before["recoveries"] == 0 and [r["cause"] for r in before["latest"]] == ["start"], before
+    assert all(c["ready"] for c in before["chunks"]) and {c["node"] for c in before["chunks"]} == {n["id"] for n in before["nodes"]}, before
+    assert all(n["alive"] and 0 < n["memory_used"] < n["memory_limit"] for n in before["nodes"]), before
+    assert api.call("POST", "/v1/completions", {"prompt": [1, 2, 3], "max_tokens": 4, "temperature": 0})[0] == 200
+    # The client gets its last token a moment before the numbers change.
+    end = time.time() + 10
+    while (m := api.call("GET", "/metrics")[1])["requests"]["done"] == before["requests"]["done"]:
+        assert time.time() < end, m
+        time.sleep(0.01)
+    assert m["tokens"] == {"in": before["tokens"]["in"] + 3, "out": before["tokens"]["out"] + 4}, (before, m)
+    while not all(n["rss"] > 0 for n in api.call("GET", "/metrics")[1]["nodes"]):  # comes with the heartbeats
+        assert time.time() < end
+        time.sleep(0.05)
+    print("dashboard: page and numbers are right", flush=True)
 
 
 def full_and_hang_up() -> None:

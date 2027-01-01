@@ -11,12 +11,30 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#else
+#include <fstream>
+#endif
 
 namespace prism {
 
 static const Millis kPoll(50);
 static const Millis kConnect(5000);
 static const Millis kRetry(1000);
+
+// Memory this process uses now, including the parts of the model files in RAM.
+static uint64_t rss_bytes() {
+#ifdef __APPLE__
+    mach_task_basic_info   info;
+    mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+    return task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &n) == KERN_SUCCESS ? info.resident_size : 0;
+#else
+    uint64_t      total = 0, resident = 0;
+    std::ifstream in("/proc/self/statm");
+    return in >> total >> resident ? resident * uint64_t(sysconf(_SC_PAGESIZE)) : 0;
+#endif
+}
 
 // The coordinator has gone, or this node has to join again.
 struct SessionOver : std::runtime_error {
@@ -68,7 +86,7 @@ struct Worker::Session {
             Connection conn(connect_to(cfg.coord_host, cfg.coord_port, kConnect));
             Message    unused;
             while (!stop) {
-                if (conn.send(make_control(MsgType::HEARTBEAT, 0, cfg.node), cfg.send_timeout) != IoStatus::OK) break;
+                if (conn.send(make_control(MsgType::HEARTBEAT, 0, to_json(Heartbeat{cfg.node, rss_bytes(), uint32_t(inbox.size())})), cfg.send_timeout) != IoStatus::OK) break;
                 // Nothing is ever sent back, so this waits one interval and notices a close.
                 if (conn.recv(unused, cfg.heartbeat) != IoStatus::TIMEOUT) break;
             }

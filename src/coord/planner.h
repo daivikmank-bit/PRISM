@@ -44,6 +44,11 @@ std::vector<ChunkNeed> chunk_needs(const Manifest & manifest, const Plan & plan)
 // the one with the most memory left. Returns nothing if they do not all fit.
 std::vector<std::string> place_chunks(std::vector<std::string> owners, const std::vector<NodeInfo> & nodes,
                                       const std::vector<ChunkNeed> & needs);
+// An even layout with neighbouring chunks together, for when no answer is running
+// and a move costs only the loading. Returns nothing if `owners` is already as
+// good, or if an even layout does not fit.
+std::vector<std::string> balance_chunks(const std::vector<std::string> & owners, const std::vector<NodeInfo> & nodes,
+                                        const std::vector<ChunkNeed> & needs);
 // What `node` uses under this placement.
 uint64_t memory_used(const std::string & node, const std::vector<std::string> & owners, const std::vector<ChunkNeed> & needs);
 
