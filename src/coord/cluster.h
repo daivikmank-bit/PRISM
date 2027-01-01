@@ -54,6 +54,9 @@ public:
     // Frees a sequence on every node. Its ID can be used again afterwards.
     void end_seq(int32_t seq);
 
+    // Notices dead nodes while there is nothing to run. Call it regularly.
+    void idle();
+
     uint64_t epoch() const { return epoch_; }
 
 private:

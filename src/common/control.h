@@ -15,6 +15,7 @@ struct Manifest {
         uint64_t    bytes;
         std::string sha256;
     };
+    std::string        source;  // file name of the model that was split
     std::vector<Chunk> chunks;
 
     std::vector<std::string> hashes() const;

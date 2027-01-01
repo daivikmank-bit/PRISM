@@ -44,6 +44,7 @@ Manifest load_manifest(const std::string & shard_dir) {
     const std::string text((std::istreambuf_iterator<char>(in)), {});
     return parse("manifest", text, [&](const json & j) {
         Manifest m;
+        j.at("source").get_to(m.source);
         for (const auto & c : j.at("chunks")) {
             if (c.at("index").get<size_t>() != m.chunks.size()) throw std::runtime_error("bad manifest: chunks are out of order");
             m.chunks.push_back({shard_dir + "/" + c.at("file").get<std::string>(), c.at("bytes").get<uint64_t>(),

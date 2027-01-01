@@ -57,12 +57,18 @@ endif()
 add_library(prism_net STATIC
   src/common/control.cpp src/common/log.cpp src/common/protocol.cpp src/common/socket.cpp
   src/coord/cluster.cpp src/coord/membership.cpp src/coord/planner.cpp
+  src/coord/sampler.cpp src/coord/scheduler.cpp
   src/worker/activation_log.cpp)
 target_include_directories(prism_net PUBLIC src)
 target_include_directories(prism_net SYSTEM PUBLIC ${LLAMA_DIR}/vendor)  # nlohmann/json
 target_link_libraries(prism_net PUBLIC Threads::Threads)
 
 if(PRISM_ENGINE)
+  # llama.cpp builds this only for its own programs.
+  add_library(prism_httplib STATIC ${LLAMA_DIR}/vendor/cpp-httplib/httplib.cpp)
+  target_compile_options(prism_httplib PRIVATE -w)
+  target_link_libraries(prism_httplib PUBLIC Threads::Threads)
+
   add_library(prism_engine STATIC
     src/worker/stage.cpp src/worker/worker.cpp src/coord/generate.cpp src/coord/tokenizer.cpp)
   target_link_libraries(prism_engine PUBLIC prism_net llama)
@@ -77,7 +83,8 @@ if(PRISM_ENGINE)
 
   add_executable(prism_worker src/worker/worker_main.cpp)
   target_compile_definitions(prism_worker PRIVATE PRISM_BUILD_ID="${build_id}")
-  add_executable(prism_coord src/coord/coord_main.cpp)
+  add_executable(prism_coord src/coord/coord_main.cpp src/coord/http_api.cpp)
+  target_link_libraries(prism_coord PRIVATE prism_httplib)
   add_executable(prism_single tools/single.cpp)
   foreach(program prism_worker prism_coord prism_single)
     target_link_libraries(${program} PRIVATE prism_engine)

@@ -5,9 +5,10 @@ answers going when a laptop is switched off mid-sentence. The design is in
 [imp_plan.md](imp_plan.md).
 
 **Status:** a model can be split over several worker processes connected by TCP,
-and gives the same tokens and logits as the unsplit model (plan week 4). So far
-this has only run on one machine, with one request at a time. If a worker dies,
-the coordinator stops with an error; recovery is plan weeks 8 and 9.
+and serves several users at once over HTTP. Each answer has the same tokens and
+logits as that prompt alone on the unsplit model (plan week 6). So far this has
+only run on one machine. If a worker dies, every user gets an error and the
+coordinator stops; recovery is plan weeks 8 and 9.
 
 ## Build and test
 
@@ -52,8 +53,7 @@ trust: there is no encryption or password.
 
 ```sh
 # on the coordinator, which needs the folder too (for the vocabulary)
-build/prism_coord --listen 192.168.1.10:7000 --shards shards/ --nodes 2 \
-    --prompts bench/prompts.jsonl > cluster.jsonl
+build/prism_coord --listen 192.168.1.10:7000 --shards shards/ --nodes 2 --http 127.0.0.1:8080
 
 # on each worker
 build/prism_worker --id laptop1 --coord 192.168.1.10:7000 --listen 192.168.1.11:7001 --shards shards/
@@ -63,9 +63,25 @@ Workers keep running and join the next coordinator by themselves. A worker is
 refused if its shard files or its build (llama.cpp commit, flags, compiler
 version, OS) differ from the others, because results would then not be exact.
 
-To check the answers against the unsplit model on one machine:
+The HTTP API follows OpenAI's, so most clients work with the base URL
+`http://127.0.0.1:8080/v1`. Give `--http` the LAN address to let other machines in.
 
 ```sh
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+    -d '{"stream": true, "messages": [{"role": "user", "content": "Hello!"}]}'
+```
+
+At most `--seqs` requests (8) run at once and `--queue` more (16) wait; after
+that, clients get status 429. A request is limited to `--ctx` tokens (2048),
+prompt included. Options that are not supported, such as `stop` and `tools`, are
+refused with status 400 rather than ignored.
+
+To check the answers against the unsplit model on one machine, let the
+coordinator read a prompt file instead of serving HTTP:
+
+```sh
+build/prism_coord --listen 192.168.1.10:7000 --shards shards/ --nodes 2 \
+    --prompts bench/prompts.jsonl > cluster.jsonl
 build/prism_single --model qwen2.5-14b-instruct-q4_k_m.gguf --prompts bench/prompts.jsonl > single.jsonl
 cmp cluster.jsonl single.jsonl && echo identical
 ```

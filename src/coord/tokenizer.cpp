@@ -42,6 +42,22 @@ std::string Tokenizer::decode(const std::vector<int32_t> & tokens) const {
     return out;
 }
 
+std::string Tokenizer::chat_prompt(const std::vector<std::pair<std::string, std::string>> & messages) const {
+    const char * format = llama_model_chat_template(model_.get(), nullptr);
+    if (format == nullptr) throw std::invalid_argument("this model has no chat format; use /v1/completions");
+    std::vector<llama_chat_message> list;
+    for (const auto & [role, content] : messages) list.push_back({role.c_str(), content.c_str()});
+    std::string out;
+    int32_t     n = llama_chat_apply_template(format, list.data(), list.size(), true, nullptr, 0);
+    if (n >= 0) {
+        out.resize(static_cast<size_t>(n) + 1);  // room for a terminating zero
+        n = llama_chat_apply_template(format, list.data(), list.size(), true, out.data(), static_cast<int32_t>(out.size()));
+    }
+    if (n < 0) throw std::invalid_argument("this model's chat format is not supported; use /v1/completions");
+    out.resize(static_cast<size_t>(n));
+    return out;
+}
+
 bool    Tokenizer::is_end(int32_t token) const { return llama_vocab_is_eog(vocab_, token); }
 int32_t Tokenizer::size() const { return llama_vocab_n_tokens(vocab_); }
 

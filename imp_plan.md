@@ -290,10 +290,11 @@ PRISM/                         # * = not written yet
     common/   protocol.{h,cpp}  control.{h,cpp}  socket.{h,cpp}  log.{h,cpp}  queue.h  args.h
     worker/   stage.{h,cpp}     activation_log.{h,cpp}  worker.{h,cpp}  worker_main.cpp
     coord/    membership.{h,cpp}  planner.{h,cpp}  cluster.{h,cpp}  generate.{h,cpp}
-              tokenizer.{h,cpp}   coord_main.cpp
-              scheduler.{h,cpp}*  recovery.{h,cpp}*  http_api.{h,cpp}*
+              tokenizer.{h,cpp}   sampler.{h,cpp}  scheduler.{h,cpp}  http_api.{h,cpp}
+              coord_main.cpp      recovery.{h,cpp}*
   dashboard/*                  # plain HTML/JS polling /metrics
-  tests/      test_protocol  test_network  test_cluster  test_parity  test_end_to_end.py
+  tests/      test_protocol  test_network  test_cluster  test_scheduler  test_parity
+              test_end_to_end.py  test_http.py
   bench/      prompts.jsonl  run.py*  results/*
 ```
 
@@ -316,7 +317,7 @@ public:
 
 Each week ends with a gate. If a gate fails, fix it before moving on.
 
-**Progress, 1 Jan 2027:** the code for weeks 1 to 4 is written, and every gate passes on one machine. Week 4: two worker processes on loopback TCP gave the same tokens and logits as the unsplit Qwen2.5-1.5B (Q4_K_M, 8 chunks) on the 20 prompts in `bench/prompts.jsonl`. The week 3 split gate and the week 8 rebuild gate pass on the same model in one process. Still open: **real laptops**. Nothing has crossed a real network yet, so repeat the week 4 gate on two laptops before starting week 5. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
+**Progress, 1 Jan 2027:** the code for weeks 1 to 4 and week 6 is written, and those gates pass on one machine. Week 4: two worker processes on loopback TCP gave the same tokens and logits as the unsplit Qwen2.5-1.5B (Q4_K_M, 8 chunks) on the 20 prompts in `bench/prompts.jsonl`. Week 6: 4 and 8 simultaneous HTTP users each got exactly the tokens and logits of their prompt alone. Batching did not raise the total speed there (25.0 tokens/s with 1 user, 24.0 with 8), so more throughput has to come from week 7, and that can only be measured on separate laptops. The week 3 split gate and the week 8 rebuild gate pass on the same model in one process. Still open: week 5 (14B, 4 nodes) and **real laptops**. Nothing has crossed a real network yet, so repeat the week 4 gate on two laptops before week 5. Everyone should still do the week 1–3 exercises, since the whole team has to understand this code.
 
 | Week | Build | Gate |
 |---|---|---|

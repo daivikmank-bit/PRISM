@@ -237,4 +237,10 @@ void Cluster::end_seq(int32_t seq) {
     }
 }
 
+void Cluster::idle() {
+    Message     msg;
+    std::string from;
+    if (next(msg, from, Millis(0))) log_line("ignored an unexpected message from node " + from);
+}
+
 }  // namespace prism

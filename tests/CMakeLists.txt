@@ -1,4 +1,4 @@
-foreach(name protocol network cluster)
+foreach(name protocol network cluster scheduler)
   add_executable(test_${name} test_${name}.cpp)
   target_link_libraries(test_${name} PRIVATE prism_net)
   add_test(NAME ${name} COMMAND test_${name})
@@ -36,7 +36,9 @@ if(PRISM_ENGINE)
   endforeach()
 
   # Real processes over TCP on this machine, on the format the real model uses.
-  add_test(NAME end_to_end COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_end_to_end.py
-    ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/q4.gguf ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m)
-  set_tests_properties(end_to_end PROPERTIES TIMEOUT 600 RUN_SERIAL ON)
+  foreach(name end_to_end http)
+    add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_${name}.py
+      ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m/q4.gguf ${CMAKE_CURRENT_BINARY_DIR}/models/q4_k_m)
+    set_tests_properties(${name} PROPERTIES TIMEOUT 600 RUN_SERIAL ON)
+  endforeach()
 endif()

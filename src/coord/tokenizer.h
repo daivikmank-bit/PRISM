@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct llama_model;
@@ -17,6 +18,9 @@ public:
 
     std::vector<int32_t> encode(const std::string & text) const;  // throws if the model has no tokenizer
     std::string          decode(const std::vector<int32_t> & tokens) const;  // "" if it has none
+    // Turns {role, content} messages into a prompt with the model's own chat
+    // format, ready for the assistant's answer. Throws if the model has none.
+    std::string          chat_prompt(const std::vector<std::pair<std::string, std::string>> & messages) const;
     bool                 is_end(int32_t token) const;
     int32_t              size() const;
 

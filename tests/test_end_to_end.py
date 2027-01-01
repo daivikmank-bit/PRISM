@@ -8,71 +8,15 @@ that losing a worker ends the run with an error instead of a hang.
 import json
 import re
 import signal
-import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
+from cluster_tools import Coordinator, single, tiny_prompts, workers
+
 BIN, MODEL, SHARDS = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-MAX_TOKENS = "32"
-TIMEOUT = 600
-
-
-def tiny_prompts() -> list[dict]:
-    """20 prompts from 1 to 305 tokens, so some need several 128-token pieces."""
-    return [{"tokens": [(i * 97 + p * 31 + 5) % 512 for p in range(1 + 16 * i)]} for i in range(20)]
-
-
-def parse(text: str) -> list[dict]:
-    return [json.loads(line) for line in text.splitlines()]
-
-
-def single(prompts: Path, *extra: str) -> list[dict]:
-    r = subprocess.run([BIN / "prism_single", "--model", MODEL, "--prompts", prompts, "--max-tokens", MAX_TOKENS, *extra],
-                       stdout=subprocess.PIPE, check=True, timeout=TIMEOUT)
-    return parse(r.stdout.decode())
-
-
-class Coordinator:
-    def __init__(self, prompts: Path, nodes: int, listen: str = "127.0.0.1:0", max_tokens: str = MAX_TOKENS):
-        self.log = tempfile.NamedTemporaryFile("w+", suffix=".log")
-        self.p = subprocess.Popen(
-            [BIN / "prism_coord", "--listen", listen, "--shards", SHARDS, "--nodes", str(nodes),
-             "--prompts", prompts, "--max-tokens", max_tokens], stdout=subprocess.PIPE, stderr=self.log)
-        self.address = self.wait_for(r"listening on (\S+)")
-
-    def text(self) -> str:
-        return Path(self.log.name).read_text()
-
-    def wait_for(self, pattern: str) -> str:
-        end = time.time() + 60
-        while time.time() < end:
-            if m := re.search(pattern, self.text()):
-                return m[1] if m.groups() else m[0]
-            if self.p.poll() is not None:
-                break
-            time.sleep(0.02)
-        raise AssertionError(f"coordinator never logged {pattern!r}:\n{self.text()}")
-
-    def finish(self) -> list[dict]:
-        out, _ = self.p.communicate(timeout=TIMEOUT)
-        assert self.p.returncode == 0, self.text()
-        return parse(out.decode())
-
-
-@contextmanager
-def workers(address: str, n: int):
-    ps = [subprocess.Popen([BIN / "prism_worker", "--id", f"node{i}", "--coord", address, "--listen", "127.0.0.1:0", "--shards", SHARDS])
-          for i in range(n)]
-    try:
-        yield ps
-        assert all(p.poll() in (None, -signal.SIGKILL) for p in ps), "a worker exited by itself"
-    finally:
-        for p in ps:
-            p.kill()
-            p.wait()
+MAX_TOKENS = 32
 
 
 def compare(name: str, got: list[dict], want: list[dict]) -> None:
@@ -83,19 +27,19 @@ def compare(name: str, got: list[dict], want: list[dict]) -> None:
 
 def parity(prompts: Path, want: list[dict]) -> None:
     for n in (1, 2, 3):
-        c = Coordinator(prompts, n)
-        with workers(c.address, n):
+        c = Coordinator(BIN, SHARDS, n, "--prompts", prompts, "--max-tokens", MAX_TOKENS)
+        with workers(BIN, SHARDS, c.address, n):
             compare(f"{n} node(s)", c.finish(), want)
             if n == 2:
                 # The same workers must be able to serve the next coordinator.
-                again = Coordinator(prompts, n, listen=c.address)
+                again = Coordinator(BIN, SHARDS, n, "--prompts", prompts, "--max-tokens", MAX_TOKENS, listen=c.address)
                 compare("2 nodes, coordinator restarted", again.finish(), want)
                 assert "epoch 2:" in again.text(), again.text()
 
 
 def lost_worker(prompts: Path, sig: signal.Signals, reason: str, limit: float) -> None:
-    c = Coordinator(prompts, 2, max_tokens="1500")
-    with workers(c.address, 2) as ps:
+    c = Coordinator(BIN, SHARDS, 2, "--prompts", prompts, "--max-tokens", 1500)
+    with workers(BIN, SHARDS, c.address, 2) as ps:
         assert c.p.stdout.readline()  # the first answer is out, the next one is being generated
         ps[1].send_signal(sig)
         t0 = time.time()
@@ -111,11 +55,11 @@ def main() -> None:
         prompts = Path(tmp) / "prompts.jsonl"
         given = Path(sys.argv[4]).read_text() if len(sys.argv) > 4 else None
         prompts.write_text(given or "".join(json.dumps(p) + "\n" for p in tiny_prompts()))
-        want = single(prompts)
+        want = single(BIN, MODEL, prompts, MAX_TOKENS)
         # A model that says the same thing to everyone would hide mix-ups.
         assert len(want) >= 20 and len({tuple(w["tokens"]) for w in want}) > len(want) * 3 // 4
         # Different sequence count and piece size: this must not change any bits.
-        compare("single, other batch shape", single(prompts, "--seqs", "3", "--piece", "50"), want)
+        compare("single, other batch shape", single(BIN, MODEL, prompts, MAX_TOKENS, "--seqs", "3", "--piece", "50"), want)
         parity(prompts, want)
         if given is None:
             lost_worker(prompts, signal.SIGKILL, "connection closed", 2)
